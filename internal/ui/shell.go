@@ -133,6 +133,7 @@ var slashCommands = []slashCommand{
 	{"/setup", "", "Configure provider and model", false},
 	{"/setting", "", "Open full settings modal", false},
 	{"/settings", "", "Open full settings modal", false},
+	{"/gitignore", "", "Add local .cos files to .gitignore", false},
 	{"/update", "", "Check & install the latest ContextOS release", false},
 	{"/doctor", "", "Check environment", false},
 	{"/model", "<name>", "Set model", true},
@@ -187,6 +188,9 @@ type ShellModel struct {
 	confirmModal     *ConfirmModal
 	confirmAction    func()
 	confirmCancelTo  string
+	choiceModal      *ChoiceModal
+	choiceAction     func([]string)
+	choiceCancelTo   string
 	lanes            *LanesModel
 	treeNodes        []*GraphNode
 	treeLines        []GraphLine
@@ -586,6 +590,26 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 						m.settingsModal.History = m.cfg.ListHistory()
 					}
 				})
+			}
+		}
+		m.refreshViewport(false)
+		return m, nil
+	}
+
+	if m.state == "choice_modal" && m.choiceModal != nil {
+		selected, done, cancelled := m.choiceModal.HandleKey(msg)
+		if done {
+			action := m.choiceAction
+			back := m.choiceCancelTo
+			if back == "" {
+				back = "idle"
+			}
+			m.choiceModal = nil
+			m.choiceAction = nil
+			m.choiceCancelTo = ""
+			m.state = back
+			if !cancelled && action != nil {
+				action(selected)
 			}
 		}
 		m.refreshViewport(false)
@@ -1412,7 +1436,7 @@ func buildHelpGuide() string {
 		{"Git & Memory", []string{"/commit", "/save-point", "/intent", "/push"}},
 		{"AI, MCP & Orchestrator", []string{"/ai-provider", "/orchestrator", "/lanes", "/mcp", "/model", "/budget"}},
 		{"Chats & Attachments", []string{"/branch", "/open", "/back", "/main", "/threads", "/graph", "/history", "/new", "/clear", "/paste", "/attach", "/detach", "/clear-attachments"}},
-		{"System & External CLIs", []string{"/setting", "/settings", "/setup", "/update", "/doctor", "/stats", "/usage", "/clis", "/ext", "/details", "/help", "/exit"}},
+		{"System & External CLIs", []string{"/setting", "/settings", "/setup", "/gitignore", "/update", "/doctor", "/stats", "/usage", "/clis", "/ext", "/details", "/help", "/exit"}},
 	}
 	byName := map[string]slashCommand{}
 	for _, c := range slashCommands {
@@ -1804,14 +1828,41 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 		m.refreshViewport(true)
 		return nil
 	case "model":
+		m.appendUser(val)
 		if len(args) == 0 {
-			m.transcript = append(m.transcript, fmt.Sprintf("Model: %s", m.cfg.Model))
+			if m.cfg.LocalOnly {
+				m.appendAssistant("No AI model is active right now — ContextOS is running in **Local mode** (no API key configured).\n\n- **Add a free or paid key:** run `/ai-provider` (Gemini, OpenRouter, Groq, Claude, or OpenAI)\n- **Or use your editor AI (no key):** run `/mcp` to connect Antigravity, Claude Code, or Cursor", "")
+			} else {
+				m.appendAssistant(fmt.Sprintf("Active model: **`%s`** (%s)\n\nSwitch anytime with `/model <name>` or manage profiles in `/ai-provider`.", m.cfg.Model, m.cfg.Provider), "")
+			}
 			m.refreshViewport(true)
 			return nil
 		}
 		m.cfg.Model = args[0]
-		m.transcript = append(m.transcript, fmt.Sprintf("Model set to %s.", args[0]))
+		if m.cfg.LocalOnly {
+			m.appendAssistant(fmt.Sprintf("Saved default model preference **`%s`**.\n\nNo API key is active yet — add one in `/ai-provider` (or set an env var) to start using this model.", args[0]), "")
+		} else {
+			m.appendAssistant(fmt.Sprintf("Active model switched to **`%s`**.", args[0]), "")
+		}
 		m.refreshViewport(true)
+		return nil
+	case "gitignore":
+		opts := []PromptOption{
+			{Label: ".cos/index.db*", Value: ".cos/index.db*", Description: "local rebuildable DB & private chats", Selected: true},
+			{Label: ".cos/cache/", Value: ".cos/cache/", Description: "temp images, hashes & pending intents", Selected: true},
+		}
+		cm := NewChoiceModal("Update .gitignore", "Choose which local ContextOS paths to ignore (keeps .cos/memory/ tracked for your team):", opts, true)
+		m.choiceModal = &cm
+		m.choiceCancelTo = "idle"
+		m.choiceAction = func(selected []string) {
+			if len(selected) == 0 {
+				m.appendAssistant("No `.gitignore` entries selected — nothing changed.", "")
+				return
+			}
+			m.appendAssistant(m.runCommand("gitignore", selected), "")
+		}
+		m.state = "choice_modal"
+		m.refreshViewport(false)
 		return nil
 	case "exit", "quit":
 		if m.cancelAsk != nil {
@@ -2084,7 +2135,7 @@ func (m *ShellModel) popupRowCount() int {
 
 func (m *ShellModel) isOverlayState() bool {
 	switch m.state {
-	case "providers", "provider_form", "tree_picker", "graph_view", "lanes_view", "confirm_modal", "mcp_menu", "settings_modal", "commit_modal":
+	case "providers", "provider_form", "tree_picker", "graph_view", "lanes_view", "confirm_modal", "choice_modal", "mcp_menu", "settings_modal", "commit_modal":
 		return true
 	}
 	return false
@@ -2195,27 +2246,58 @@ func (m *ShellModel) reviewLineCount() int {
 }
 
 func (m *ShellModel) renderMcpMenu() string {
+	pal := PaletteFor(m.cfg.Theme)
+	useColor := ShouldUseColor(m.cfg.Theme)
 	installed := map[string]bool{}
 	if m.cfg.MCPInstalled != nil {
 		for _, name := range m.cfg.MCPInstalled() {
 			installed[strings.ToLower(strings.TrimSpace(name))] = true
 		}
 	}
-	mark := func(name string) string {
+	status := func(name string) string {
 		if installed[name] {
-			return "x"
+			return styleFor(pal.Primary, useColor).Bold(true).Render("● Connected")
 		}
-		return " "
+		return styleFor(pal.Muted, useColor).Render("○ Not configured")
 	}
 	lines := []string{
-		"MCP hosts:",
-		fmt.Sprintf("  [%s] Antigravity   [%s] Claude Code   [%s] Cursor", mark("antigravity"), mark("claude"), mark("cursor")),
-		"Press 1 Antigravity · 2 Claude · 3 Cursor · a All · esc Back",
+		styleFor(pal.Primary, useColor).Bold(true).Render("MCP Server Setup") + styleFor(pal.Muted, useColor).Render("  ·  0 API key · 8 local tools over stdio"),
+		"",
+		fmt.Sprintf("  [1] %-14s %-26s %s", "Antigravity", ".agents/mcp_config.json", status("antigravity")),
+		fmt.Sprintf("  [2] %-14s %-26s %s", "Claude Code", ".mcp.json", status("claude")),
+		fmt.Sprintf("  [3] %-14s %-26s %s", "Cursor", ".cursor/mcp.json", status("cursor")),
+		"  [a] Install all 3 hosts safely (merges config, never deletes other servers)",
+		"",
+		styleFor(pal.Muted, useColor).Render("Tools exposed: cos_context · cos_wiki · cos_status · cos_blast_radius · cos_why · cos_search · cos_verify_patch · cos_save_decision"),
+		styleFor(pal.Muted, useColor).Render("After installing: reload/restart your editor so it picks up the ContextOS MCP server."),
+		"",
+		styleFor(pal.Muted, useColor).Render("Press 1 / 2 / 3 / a to install · esc to go back"),
 	}
 	if m.mcpMsg != "" {
-		lines = append(lines, strings.Split(m.mcpMsg, "\n")...)
+		msgColor := pal.Primary
+		if strings.HasPrefix(strings.ToLower(m.mcpMsg), "error:") {
+			msgColor = pal.Error
+		}
+		lines = append(lines, "")
+		for _, ln := range strings.Split(m.mcpMsg, "\n") {
+			lines = append(lines, styleFor(msgColor, useColor).Render(ln))
+		}
 	}
-	return styleFor(PaletteFor(m.cfg.Theme).Primary, ShouldUseColor(m.cfg.Theme)).Render(strings.Join(lines, "\n"))
+	body := strings.Join(lines, "\n")
+	if !useColor {
+		return body
+	}
+	w := m.mainContentWidth() - 2
+	if w < 44 {
+		w = 44
+	}
+	return lipgloss.NewStyle().
+		Width(w).
+		Padding(1, 2).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color(pal.Border)).
+		Background(lipgloss.Color(pal.Surface)).
+		Render(body)
 }
 
 // View renders the shell screen inside a clean full-screen terminal view.
@@ -2262,6 +2344,10 @@ func (m *ShellModel) View() tea.View {
 		case "confirm_modal":
 			if m.confirmModal != nil {
 				mainParts = append(mainParts, m.confirmModal.Render(cw, m.cfg.Theme))
+			}
+		case "choice_modal":
+			if m.choiceModal != nil {
+				mainParts = append(mainParts, m.choiceModal.Render(cw, m.cfg.Theme))
 			}
 		}
 	} else if len(m.parentStack) > 0 {
@@ -2338,7 +2424,11 @@ func (m *ShellModel) View() tea.View {
 	if c := RenderAttachmentChips(m.attachments, cw, m.cfg.Theme); c != "" {
 		mainParts = append(mainParts, c)
 	}
-	mainParts = append(mainParts, RenderComposerBox(m.input, m.modeText(), m.cfg.Model, m.cfg.Budget, cw, m.cfg.Theme))
+	composerModel := m.cfg.Model
+	if m.cfg.LocalOnly {
+		composerModel = ""
+	}
+	mainParts = append(mainParts, RenderComposerBox(m.input, m.modeText(), composerModel, m.cfg.Budget, cw, m.cfg.Theme))
 	hint := "enter send · pgup/pgdn scroll · / cmds · @ files · ctrl+o details · ctrl+e edit · ctrl+c quit"
 	if Breakpoint(cw) == "compact" {
 		hint = "enter · / · ctrl+o · ctrl+c"

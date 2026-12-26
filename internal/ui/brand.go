@@ -9,7 +9,7 @@ import (
 
 // COSLogoPixels is the 18x18 pixel grid sampled from the official ContextOS
 // rounded graphite & glowing-emerald C-cube logo. Rendered with ANSI half-blocks
-// (▀) so terminals show a crisp, true-color icon just like modern macOS CLIs.
+// (▀) so terminals show a crisp, true-color icon.
 var COSLogoPixels = [18][18]string{
 	{"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""},
 	{"", "", "", "", "", "", "", "", "#3a4345", "#364041", "", "", "", "", "", "", "", ""},
@@ -66,15 +66,15 @@ func RenderLogo(theme string) string {
 		}
 		out = append(out, row.String())
 	}
-	// Trim blank first/last rows so logo sits tightly aligned beside title text.
 	if len(out) > 2 && strings.TrimSpace(out[0]) == "" {
 		out = out[1:]
 	}
 	return strings.Join(out, "\n")
 }
 
-// RenderHeaderBar draws a crisp macOS-inspired top window bar with subtle
-// traffic dots, active chat tab, repo badge, update notice, and mode pill.
+// RenderHeaderBar draws a minimal, refined top bar (inspired by Linear/Raycast/Zed)
+// with zero fake window buttons: crisp brand mark, active thread label, repo/branch,
+// optional update notice, and honest active mode badge.
 func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme string) string {
 	w := width
 	if w <= 0 {
@@ -83,16 +83,11 @@ func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme 
 	pal := PaletteFor(theme)
 	useColor := ShouldUseColor(theme)
 
-	dots := "● ● ●"
-	if useColor {
-		dots = styleFor("#ff5f56", true).Render("●") + " " +
-			styleFor("#ffbd2e", true).Render("●") + " " +
-			styleFor("#27c93f", true).Render("●")
-	}
-
+	mark := "◆"
 	brand := "cos"
 	if useColor {
-		brand = styleFor(pal.Primary, true).Bold(true).Render("cos")
+		mark = styleFor(pal.Primary, true).Bold(true).Render("◆")
+		brand = styleFor(pal.Text, true).Bold(true).Render("cos")
 	}
 	repo := info.Repo
 	if repo == "" {
@@ -106,10 +101,11 @@ func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme 
 	if title == "" {
 		title = "Main"
 	}
+	sep := styleFor(pal.Border, useColor).Render("  │  ")
 
-	left := dots + "  " + brand + "  " + styleFor(pal.Muted, useColor).Render(truncate(title, 28))
+	left := mark + " " + brand + sep + styleFor(pal.Muted, useColor).Render(truncate(title, 28))
 	if w < 72 {
-		left = brand + " · " + truncate(repo, 18) + " (" + truncate(branch, 12) + ")"
+		left = mark + " " + brand + " · " + truncate(repo, 18) + " (" + truncate(branch, 12) + ")"
 	}
 
 	mode := info.ModeText
@@ -118,7 +114,7 @@ func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme 
 	}
 	rightParts := []string{}
 	if updateTag != "" {
-		badge := "↑ " + updateTag
+		badge := "↑ /update " + updateTag
 		if useColor {
 			badge = styleFor(pal.Warning, true).Bold(true).Render(badge)
 		}
@@ -128,8 +124,22 @@ func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme 
 		repoBadge := fmt.Sprintf("%s (%s) · %d files", repo, branch, info.Files)
 		rightParts = append(rightParts, styleFor(pal.Muted, useColor).Render(repoBadge))
 	}
-	rightParts = append(rightParts, styleFor(pal.Primary, useColor).Render(mode))
-	right := strings.Join(rightParts, styleFor(pal.Border, useColor).Render("  │  "))
+	modeStyled := mode
+	if useColor {
+		bg := pal.Highlight
+		fg := pal.Primary
+		if strings.HasPrefix(strings.ToLower(mode), "local") {
+			bg = pal.Surface
+			fg = pal.Muted
+		}
+		modeStyled = lipgloss.NewStyle().
+			Foreground(lipgloss.Color(fg)).
+			Background(lipgloss.Color(bg)).
+			Padding(0, 1).
+			Render(mode)
+	}
+	rightParts = append(rightParts, modeStyled)
+	right := strings.Join(rightParts, sep)
 
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	var top string
@@ -142,8 +152,8 @@ func RenderHeaderBar(width int, info StatusBarInfo, chatTitle, updateTag, theme 
 	return top + "\n" + rule
 }
 
-// RenderWelcomeScreen draws a clean macOS/Antigravity-style launch view with
-// the C-cube pixel logo beside repo metadata, update banner, and Quick Start chips.
+// RenderWelcomeScreen draws a calm, elevated launch view with the C-cube pixel
+// logo beside repo metadata, update banner, and Quick Start pills.
 func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag, theme string) string {
 	pal := PaletteFor(theme)
 	useColor := ShouldUseColor(theme)
@@ -159,8 +169,8 @@ func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag
 
 	title := "ContextOS " + version
 	if useColor {
-		title = styleFor(pal.Primary, true).Bold(true).Render("ContextOS") +
-			styleFor(pal.Muted, true).Render(" "+version)
+		title = styleFor(pal.Text, true).Bold(true).Render("ContextOS") +
+			styleFor(pal.Muted, true).Render("  "+version)
 	}
 	repoLine := fmt.Sprintf("%s (%s) · %s · %d files", info.Repo, info.Branch, info.Languages, info.Files)
 	metaLines := []string{
@@ -181,14 +191,14 @@ func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag
 	logo := RenderLogo(theme)
 	var hero string
 	if width >= 62 {
-		hero = lipgloss.JoinHorizontal(lipgloss.Center, logo, "   ", strings.Join(metaLines, "\n"))
+		hero = lipgloss.JoinHorizontal(lipgloss.Center, logo, "    ", strings.Join(metaLines, "\n"))
 	} else {
 		hero = strings.Join(append([]string{logo}, metaLines...), "\n")
 	}
 
 	blocks := []string{hero}
 	if width >= 54 {
-		chips := "Try: explain project  ·  what is this about  ·  /wiki  ·  /help"
+		chips := "Try: explain project  ·  /wiki  ·  /ai-provider  ·  /mcp  ·  /help"
 		if useColor {
 			chip := func(s string) string {
 				return lipgloss.NewStyle().
@@ -201,7 +211,7 @@ func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag
 		}
 		blocks = append(blocks, "", styleFor(pal.Muted, useColor).Render("Quick start"), chips)
 		if strings.HasPrefix(strings.ToLower(modeLine), "local") {
-			blocks = append(blocks, "", styleFor(pal.Muted, useColor).Render("Project manager mode active (0 tokens). Add an AI key via /ai-provider or connect /mcp."))
+			blocks = append(blocks, "", styleFor(pal.Muted, useColor).Render("No AI key configured — local answers run at 0 tokens. Add one via /ai-provider or connect /mcp."))
 		}
 	}
 
@@ -212,7 +222,7 @@ func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
 }
 
-// RenderUserCard wraps every user message in an elevated dark card with a thick
+// RenderUserCard wraps every user message in a soft dark card with a crisp
 // left emerald accent bar so each turn is unmistakably separated.
 func RenderUserCard(query string, width int, theme string) string {
 	w := width - 2
@@ -234,8 +244,10 @@ func RenderUserCard(query string, width int, theme string) string {
 	return "\n" + box.Render(query) + "\n"
 }
 
-// RenderComposerBox renders a rounded macOS-style elevated composer card with
-// an emerald prompt arrow, placeholder when empty, and mode footer inside.
+// RenderComposerBox renders a rounded elevated composer card with an emerald
+// prompt arrow, placeholder when empty, and honest mode/model footer inside.
+// Callers MUST pass model="" when running in LocalOnly mode so no unconfigured
+// default model name is displayed.
 func RenderComposerBox(input, modeText, model string, budget, width int, theme string) string {
 	w := width
 	if w < 30 {
@@ -282,6 +294,9 @@ func RenderComposerBox(input, modeText, model string, budget, width int, theme s
 	}
 
 	footer := styleFor(pal.Primary, true).Bold(true).Render(modeText)
+	if strings.HasPrefix(strings.ToLower(modeText), "local") {
+		footer = styleFor(pal.Muted, true).Bold(true).Render(modeText)
+	}
 	rest := []string{}
 	if model != "" && !strings.Contains(modeText, model) {
 		rest = append(rest, model)
@@ -298,8 +313,8 @@ func RenderComposerBox(input, modeText, model string, budget, width int, theme s
 	return box.Render(line1 + "\n\n" + footer)
 }
 
-// RenderContextSidebar draws the right-hand OpenCode-style context panel on
-// wide terminals (>= 112 cols).
+// RenderContextSidebar draws the right-hand rounded context panel on wide
+// terminals (>= 112 cols).
 func RenderContextSidebar(width, height int, chatTitle string, usedTok, budget int, savedPct float64, info StatusBarInfo, updateTag, theme string) string {
 	pal := PaletteFor(theme)
 	useColor := ShouldUseColor(theme)

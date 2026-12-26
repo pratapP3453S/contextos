@@ -164,23 +164,55 @@ func maybeUpdateGitignore(repo string, opts InitOptions) {
 		out = os.Stdout
 	}
 	approved, prompted := ui.PromptConfirm(ui.PromptConfig{
-		Title:    "Update .gitignore?",
-		Message:  "Add " + strings.Join(missing, " and ") + " (keeps .cos/memory/ tracked for your team).",
-		YesLabel: "Add to .gitignore",
-		NoLabel:  "Skip",
-		AutoYes:  opts.Yes,
-		In:       opts.In,
-		Out:      out,
+		Title:      "Update .gitignore?",
+		Message:    "Add " + strings.Join(missing, " and ") + " (keeps .cos/memory/ tracked for your team).",
+		YesLabel:   "Add to .gitignore",
+		NoLabel:    "Skip",
+		DefaultYes: true,
+		AutoYes:    opts.Yes,
+		In:         opts.In,
+		Out:        out,
 	})
 	if !approved {
 		if !prompted {
-			fmt.Fprintf(out, "Reminder: add %s to .gitignore (re-run with --yes to update automatically).\n", strings.Join(missing, " and "))
+			fmt.Fprintf(out, "Reminder: add %s to .gitignore (run '/gitignore' inside cos or 'cos init --yes').\n", strings.Join(missing, " and "))
 		} else {
-			fmt.Fprintf(out, "Skipped .gitignore update. Reminder: add %s manually.\n", strings.Join(missing, " and "))
+			fmt.Fprintf(out, "Skipped .gitignore update. Run '/gitignore' inside cos anytime to add them later.\n")
 		}
 		return
 	}
 
+	msg, err := UpdateGitignoreEntries(repo, missing)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not update .gitignore: %v\n", err)
+		return
+	}
+	fmt.Fprintln(out, msg)
+}
+
+// UpdateGitignoreEntries idempotently appends only missing entries into repo's
+// .gitignore under "# ContextOS local files" without touching existing lines.
+func UpdateGitignoreEntries(repo string, entries []string) (string, error) {
+	giPath := filepath.Join(repo, ".gitignore")
+	existing := ""
+	if data, err := os.ReadFile(giPath); err == nil {
+		existing = string(data)
+	}
+	present := map[string]bool{}
+	for _, ln := range strings.Split(existing, "\n") {
+		present[strings.TrimSpace(ln)] = true
+	}
+	var added []string
+	for _, e := range entries {
+		e = strings.TrimSpace(e)
+		if e != "" && !present[e] {
+			added = append(added, e)
+			present[e] = true
+		}
+	}
+	if len(added) == 0 {
+		return ".gitignore already contains those entries.", nil
+	}
 	var b strings.Builder
 	b.WriteString(existing)
 	if len(existing) > 0 && !strings.HasSuffix(existing, "\n") {
@@ -192,14 +224,13 @@ func maybeUpdateGitignore(repo string, opts InitOptions) {
 	if !strings.Contains(existing, "# ContextOS local files") {
 		b.WriteString("# ContextOS local files\n")
 	}
-	for _, entry := range missing {
+	for _, entry := range added {
 		b.WriteString(entry + "\n")
 	}
 	if err := os.WriteFile(giPath, []byte(b.String()), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not update .gitignore: %v\n", err)
-		return
+		return "", err
 	}
-	fmt.Fprintf(out, "Updated .gitignore with: %s\n", strings.Join(missing, ", "))
+	return "Updated .gitignore with: " + strings.Join(added, ", "), nil
 }
 
 var manifestNames = []string{

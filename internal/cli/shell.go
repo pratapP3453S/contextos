@@ -491,6 +491,12 @@ func runShell(repo string) error {
 				return RunExtCLI(ctx, args)
 			case "wiki":
 				return readWikiPage(repo, target)
+			case "gitignore":
+				entries := args
+				if len(entries) == 0 {
+					entries = []string{".cos/index.db*", ".cos/cache/"}
+				}
+				return UpdateGitignoreEntries(repo, entries)
 			case "why":
 				if target == "" {
 					return recentCommitsText(repo, 10), nil
