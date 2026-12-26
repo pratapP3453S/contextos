@@ -61,13 +61,21 @@ func ClassifyInput(raw string) (IntentKind, string) {
 		return IntentSlash, strings.TrimSpace(strings.TrimPrefix(t, "/"))
 	}
 
-	// Greetings / help.
-	if lower == "help" || lower == "commands" || lower == "what can you do" || lower == "what can you do?" ||
-		lower == "who are you" || lower == "thanks" || lower == "thank you" ||
-		lower == "hi" || lower == "hello" || lower == "hey" || lower == "hi!" || lower == "hello!" {
+	// Greetings / conversational / help.
+	if lower == "help" || lower == "commands" || lower == "getting started" || lower == "start" ||
+		lower == "what can you do" || lower == "what can you do?" ||
+		lower == "who are you" || lower == "who are you?" ||
+		lower == "how are you" || lower == "how are you?" || lower == "how r u" ||
+		lower == "whats up" || lower == "what's up" || lower == "what's up?" ||
+		lower == "thanks" || lower == "thank you" || lower == "thx" || lower == "ty" ||
+		lower == "ok" || lower == "okay" || lower == "cool" || lower == "nice" || lower == "great" ||
+		lower == "good morning" || lower == "good afternoon" || lower == "good evening" ||
+		lower == "namaste" || lower == "hola" || lower == "yo" || lower == "sup" ||
+		lower == "bye" || lower == "goodbye" ||
+		isGreetingWord(lower) {
 		return IntentGreeting, t
 	}
-	if len(fields) <= 2 && (fields[0] == "hi" || fields[0] == "hello" || fields[0] == "hey") {
+	if len(fields) <= 2 && isGreetingWord(fields[0]) {
 		return IntentGreeting, t
 	}
 
@@ -140,6 +148,28 @@ func ClassifyInput(raw string) (IntentKind, string) {
 	}
 
 	return IntentAsk, t
+}
+
+// isGreetingWord matches friendly variations like hi, hii, hiii, hey, heyy, hello, helloo.
+func isGreetingWord(w string) bool {
+	s := strings.Trim(strings.ToLower(strings.TrimSpace(w)), "!.?,")
+	if s == "" {
+		return false
+	}
+	if s == "hi" || s == "hey" || s == "hello" || s == "helo" || s == "hlo" {
+		return true
+	}
+	// Match elongated greetings: hii, hiii, heyy, heyyy, helloo, etc.
+	if strings.HasPrefix(s, "hi") && strings.Trim(s[2:], "i") == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "hey") && strings.Trim(s[3:], "y") == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "hello") && strings.Trim(s[5:], "o") == "" {
+		return true
+	}
+	return false
 }
 
 // stripAnyPrefix returns the remainder when lower starts with one of the

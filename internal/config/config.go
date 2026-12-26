@@ -12,7 +12,7 @@ import (
 // Config holds the .cos/config.toml settings.
 type Config struct {
 	TokenBudget    int               `mapstructure:"token_budget"`
-	Provider       string            `mapstructure:"provider"`     // gemini | anthropic | openai
+	Provider       string            `mapstructure:"provider"`     // gemini | anthropic | openai | openrouter | groq
 	Model          string            `mapstructure:"model"`
 	IgnorePaths    []string          `mapstructure:"ignore_paths"`
 	TypeChecker    map[string]string `mapstructure:"type_checker"` // e.g. {"go":"go vet ./..."}
@@ -47,7 +47,7 @@ const defaultTOML = `# ContextOS (.cos) configuration
 # Token budget for context compilation.
 token_budget = 8000
 
-# AI provider: gemini | anthropic | openai
+# AI provider: gemini | anthropic | openai | openrouter | groq
 provider = "gemini"
 
 # Model name for the selected provider.

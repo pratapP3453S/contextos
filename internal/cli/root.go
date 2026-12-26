@@ -64,6 +64,7 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(newProvidersCmd())
 	root.AddCommand(newGraphCmd())
 	root.AddCommand(newOrchestrateCmd())
+	root.AddCommand(newUpdateCmd())
 	return root
 }
 

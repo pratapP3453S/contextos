@@ -6,25 +6,34 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// Palette holds the minimal color set.
+// Palette holds the minimal color set (emerald + charcoal dark theme matching cos-web).
 type Palette struct {
-	Primary string
-	Success string
-	Warning string
-	Error   string
-	Muted   string
-	Border  string
+	Primary   string
+	Success   string
+	Warning   string
+	Error     string
+	Muted     string
+	Border    string
+	Text      string
+	Surface   string
+	Highlight string
 }
 
 // PaletteFor returns the palette for a theme (auto/dark/light/plain).
 func PaletteFor(theme string) Palette {
 	switch theme {
 	case "light":
-		return Palette{Primary: "#4f46e5", Success: "#15803d", Warning: "#b45309", Error: "#b91c1c", Muted: "#6b7280", Border: "#9ca3af"}
+		return Palette{
+			Primary: "#059669", Success: "#15803d", Warning: "#b45309", Error: "#b91c1c",
+			Muted: "#64748b", Border: "#cbd5e1", Text: "#0f172a", Surface: "#f1f5f9", Highlight: "#d1fae5",
+		}
 	case "plain":
-		return Palette{Primary: "", Success: "", Warning: "", Error: "", Muted: "", Border: ""}
+		return Palette{}
 	default: // auto / dark
-		return Palette{Primary: "#818cf8", Success: "#4ade80", Warning: "#fbbf24", Error: "#f87171", Muted: "#9ca3af", Border: "#4b5563"}
+		return Palette{
+			Primary: "#00e57a", Success: "#34d399", Warning: "#fbbf24", Error: "#f87171",
+			Muted: "#8b949e", Border: "#2d3733", Text: "#f3f5f4", Surface: "#111714", Highlight: "#142a1f",
+		}
 	}
 }
 

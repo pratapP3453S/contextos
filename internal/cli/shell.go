@@ -96,6 +96,16 @@ func runShell(repo string) error {
 		SettingsCfg:    cfg,
 		LocalOnly:      localOnly,
 		ProvidersStore: ps,
+		CheckUpdate: func(ctx context.Context) (string, bool) {
+			tag, ok, err := CheckLatestRelease(ctx, Version)
+			if err != nil {
+				return "", false
+			}
+			return tag, ok
+		},
+		OnUpdate: func(ctx context.Context) (string, error) {
+			return RunSelfUpdate(ctx, Version)
+		},
 		OnSaveSettings: func(newCfg config.Config) error {
 			cfg = newCfg
 			return SaveSetupConfig(filepath.Join(repo, ".cos", "config.toml"), newCfg)
@@ -259,24 +269,25 @@ func runShell(repo string) error {
 			if meta.OnEvent != nil {
 				meta.OnEvent(ui.EngineEvent{Stage: "search", Status: "running", Label: "Searching index", Detail: query})
 			}
-			brief, footer, err := runLocalBrief(ctx, repo, query, budget)
+			answer, pill, rawDetails, err := runLocalAnswer(ctx, repo, query, budget)
 			elapsed := time.Since(start).Milliseconds()
 			if meta.OnEvent != nil {
 				status := "done"
-				label := "Packed local context"
+				label := "Answered locally"
 				if err != nil {
 					status = "error"
-					label = "Local search failed"
+					label = "Local lookup failed"
 				}
-				meta.OnEvent(ui.EngineEvent{Stage: "pack", Status: status, Label: label, Detail: footer, ElapsedMs: elapsed})
+				meta.OnEvent(ui.EngineEvent{Stage: "pack", Status: status, Label: label, Detail: pill, ElapsedMs: elapsed})
 			}
 			if err != nil {
 				return ui.AskResponse{}, err
 			}
 			return ui.AskResponse{
-				Answer:      brief,
-				ContextPill: footer,
-				Summary:     fmt.Sprintf("Worked %.1fs · local · %s", time.Since(start).Seconds(), footer),
+				Answer:           answer,
+				ContextPill:      pill,
+				ReasoningSummary: rawDetails,
+				Summary:          fmt.Sprintf("Worked %.1fs · %s", time.Since(start).Seconds(), pill),
 			}, nil
 		},
 		OnPatchReview: func(ctx context.Context, diff string) (string, string, bool, error) {
@@ -478,9 +489,11 @@ func runShell(repo string) error {
 				return RunUsageStats(ctx, repo, target)
 			case "ext", "clis":
 				return RunExtCLI(ctx, args)
+			case "wiki":
+				return readWikiPage(repo, target)
 			case "why":
 				if target == "" {
-					return "", fmt.Errorf("usage: /why <file|symbol>")
+					return recentCommitsText(repo, 10), nil
 				}
 				err := RunWhy(ctx, repo, target, 10, false, false, &buf)
 				return buf.String(), err

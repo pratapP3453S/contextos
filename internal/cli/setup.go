@@ -48,7 +48,9 @@ func RunSetup(repo string, in io.Reader, out io.Writer) error {
 		huh.NewSelect[string]().
 			Title("AI provider").
 			Options(
-				huh.NewOption("Gemini", "gemini"),
+				huh.NewOption("Gemini (free tier · no card)", "gemini"),
+				huh.NewOption("OpenRouter (free tier · no card)", "openrouter"),
+				huh.NewOption("Groq (free tier · no card)", "groq"),
 				huh.NewOption("Anthropic", "anthropic"),
 				huh.NewOption("OpenAI", "openai"),
 			).

@@ -24,7 +24,7 @@ type ProviderFormState struct {
 	ErrMsg      string
 }
 
-var providerOptions = []string{"gemini", "anthropic", "openai"}
+var providerOptions = []string{"gemini", "anthropic", "openai", "openrouter", "groq"}
 
 func newProviderForm(edit *config.ProviderProfile) *ProviderFormState {
 	f := &ProviderFormState{
@@ -64,6 +64,10 @@ func defaultEnvForProvider(provider string) string {
 		return "ANTHROPIC_API_KEY"
 	case "openai":
 		return "OPENAI_API_KEY"
+	case "openrouter":
+		return "OPENROUTER_API_KEY"
+	case "groq":
+		return "GROQ_API_KEY"
 	default:
 		return "GEMINI_API_KEY"
 	}

@@ -162,6 +162,12 @@ func (s *SettingsModal) moveRight(delta int) {
 		if next >= 0 && next <= 3 {
 			s.FieldIdx = next
 		}
+	case "Orchestrator":
+		maxIdx := len(orchestrator.ValidRoles)
+		next := s.FieldIdx + delta
+		if next >= 0 && next <= maxIdx {
+			s.FieldIdx = next
+		}
 	}
 }
 
@@ -170,13 +176,26 @@ func (s *SettingsModal) activateSection() string {
 	case "AI & API Keys":
 		return "open_providers"
 	case "Orchestrator":
-		if s.OrchMode == "auto" {
-			s.OrchMode = "off"
-		} else {
-			s.OrchMode = "auto"
+		if !s.FocusRight || s.FieldIdx == 0 {
+			if s.OrchMode == "auto" {
+				s.OrchMode = "off"
+			} else {
+				s.OrchMode = "auto"
+			}
+			s.Notice = "Orchestrator: " + s.OrchMode
+			return "orch_toggle"
 		}
-		s.Notice = "Orchestrator: " + s.OrchMode
-		return "orch_toggle"
+		roleIdx := s.FieldIdx - 1
+		if roleIdx < 0 || roleIdx >= len(orchestrator.ValidRoles) {
+			return ""
+		}
+		if len(s.Profiles) == 0 {
+			s.Notice = "No saved profiles yet — add one in AI & API Keys"
+			return ""
+		}
+		role := orchestrator.ValidRoles[roleIdx]
+		s.cycleProfileForRole(role)
+		return "orch_role_save"
 	case "Theme":
 		themes := []string{"auto", "dark", "light", "plain"}
 		if s.FieldIdx >= 0 && s.FieldIdx < len(themes) {
@@ -374,13 +393,29 @@ func (s *SettingsModal) renderDetail(maxW int) []string {
 		}
 		lines = append(lines, "", "Press Enter to open full key manager.")
 	case "Orchestrator":
-		lines = append(lines, fmt.Sprintf("Mode: %s  (press Enter to toggle auto/off)", s.OrchMode), "")
-		for _, r := range orchestrator.ValidRoles {
-			if p, ok := orchestrator.PickProfile(s.Profiles, r); ok {
-				lines = append(lines, fmt.Sprintf("  %-10s → %s (%s)", r, p.Name, p.Model))
-			} else {
-				lines = append(lines, fmt.Sprintf("  %-10s → (default / local)", r))
+		ptr := func(i int) string {
+			if s.FocusRight && s.FieldIdx == i {
+				return "▸ "
 			}
+			return "  "
+		}
+		lines = append(lines, fmt.Sprintf("%sMode: %s  (Enter toggle)", ptr(0), s.OrchMode), "")
+		for i, r := range orchestrator.ValidRoles {
+			assigned := "(default / local)"
+			for _, p := range s.Profiles {
+				for _, pr := range p.Roles {
+					if strings.EqualFold(pr, r) {
+						assigned = fmt.Sprintf("%s (%s)", p.Name, p.Model)
+						break
+					}
+				}
+			}
+			lines = append(lines, fmt.Sprintf("%s%-10s → %s", ptr(i+1), r, assigned))
+		}
+		if len(s.Profiles) > 0 {
+			lines = append(lines, "", "Tab/→ to focus roles · Enter cycles assigned profile")
+		} else {
+			lines = append(lines, "", "Add keys under AI & API Keys to assign roles.")
 		}
 	case "Verify & Limits":
 		mark := func(i int) string {
@@ -440,6 +475,40 @@ func joinOrNone(items []string) string {
 		return "none"
 	}
 	return strings.Join(items, ", ")
+}
+
+// cycleProfileForRole rotates which saved profile explicitly owns role:
+// (unassigned) -> profile[0] -> profile[1] -> ... -> (unassigned).
+func (s *SettingsModal) cycleProfileForRole(role string) {
+	cur := -1
+	for i, p := range s.Profiles {
+		for _, r := range p.Roles {
+			if strings.EqualFold(r, role) {
+				cur = i
+				break
+			}
+		}
+		if cur >= 0 {
+			break
+		}
+	}
+	// Remove role from all profiles first.
+	for i := range s.Profiles {
+		var kept []string
+		for _, r := range s.Profiles[i].Roles {
+			if !strings.EqualFold(r, role) {
+				kept = append(kept, r)
+			}
+		}
+		s.Profiles[i].Roles = kept
+	}
+	next := cur + 1
+	if next < len(s.Profiles) {
+		s.Profiles[next].Roles = append(s.Profiles[next].Roles, role)
+		s.Notice = fmt.Sprintf("%s → %s", role, s.Profiles[next].Name)
+	} else {
+		s.Notice = fmt.Sprintf("%s → (default / local)", role)
+	}
 }
 
 func minInt(a, b int) int {

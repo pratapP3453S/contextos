@@ -343,6 +343,14 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 	if err := writePage(filepath.Join(wikiDir, "README.md"), rd.String()); err != nil {
 		return stats, err
 	}
+	// 5. knowledge.json — compact project manager graph & module card index (0 AI tokens).
+	if changed, kerr := buildAndWriteKnowledge(repoRoot, sm, gd, fileByID, modFiles, symsByFile, modDeps, notes); kerr == nil {
+		if changed {
+			stats.Generated++
+		} else {
+			stats.Skipped++
+		}
+	}
 	return stats, nil
 }
 

@@ -56,6 +56,25 @@ func TestSettingsModalSectionsValidationAndResize(t *testing.T) {
 	if act != "delete_chat:c1" {
 		t.Fatalf("expected delete_chat:c1, got %q", act)
 	}
+
+	// Orchestrator inline role cycling (index 3).
+	sm.Profiles = []config.ProviderProfile{
+		{Name: "p1", Provider: "openrouter", Model: "openrouter/free"},
+		{Name: "p2", Provider: "groq", Model: "llama-3.3-70b-versatile"},
+	}
+	sm.Section = 3
+	sm.FocusRight = true
+	sm.FieldIdx = 2 // "plan" (0=mode, 1=default, 2=plan)
+	if a := sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter}); a != "orch_role_save" {
+		t.Fatalf("expected orch_role_save, got %q", a)
+	}
+	if len(sm.Profiles[0].Roles) != 1 || sm.Profiles[0].Roles[0] != "plan" {
+		t.Fatalf("expected p1 to own plan, got %+v", sm.Profiles[0].Roles)
+	}
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(sm.Profiles[0].Roles) != 0 || len(sm.Profiles[1].Roles) != 1 || sm.Profiles[1].Roles[0] != "plan" {
+		t.Fatalf("expected plan rotated to p2, got p1=%v p2=%v", sm.Profiles[0].Roles, sm.Profiles[1].Roles)
+	}
 }
 
 func TestGraceBarCtrlEAndCancel(t *testing.T) {

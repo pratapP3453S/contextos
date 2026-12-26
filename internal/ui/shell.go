@@ -12,6 +12,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/pratapP3453S/contextos/internal/attach"
 	"github.com/pratapP3453S/contextos/internal/config"
@@ -84,6 +85,8 @@ type ShellConfig struct {
 	RunLanes       func(ctx context.Context, query string) (left, right LanePane, err error)
 	VerifyCenter   func(ctx context.Context, content string) string
 	ApplyCenter    func(ctx context.Context, content string) string
+	CheckUpdate    func(ctx context.Context) (latestTag string, hasUpdate bool)
+	OnUpdate       func(ctx context.Context) (string, error)
 }
 
 // slashCommand describes one entry in the "/" command popup.
@@ -102,6 +105,7 @@ var slashCommands = []slashCommand{
 	{"/clis", "", "List installed external AI CLIs", false},
 	{"/context", "<query>", "Build a local context brief", true},
 	{"/find", "<query>", "Search files, symbols and memory", true},
+	{"/wiki", "[page]", "Read auto-synced .cos/wiki/ docs", true},
 	{"/blast", "<target>", "Show blast radius", true},
 	{"/why", "<target>", "Show commit and decision history", true},
 	{"/verify", "<diff-file>", "Verify a unified diff file", true},
@@ -129,10 +133,12 @@ var slashCommands = []slashCommand{
 	{"/setup", "", "Configure provider and model", false},
 	{"/setting", "", "Open full settings modal", false},
 	{"/settings", "", "Open full settings modal", false},
+	{"/update", "", "Check & install the latest ContextOS release", false},
 	{"/doctor", "", "Check environment", false},
 	{"/model", "<name>", "Set model", true},
 	{"/budget", "<num>", "Set token budget", true},
 	{"/new", "", "Start a new conversation", false},
+	{"/clear", "", "Clear screen back to welcome view", false},
 	{"/help", "", "Show commands", false},
 	{"/exit", "", "Quit ContextOS", false},
 }
@@ -193,9 +199,21 @@ type ShellModel struct {
 	graceQuery       string
 	graceStart       time.Time
 	graceDuration    time.Duration
+	lastUsedTok      int
+	lastSavedPct     float64
+	updateTag        string
+	updating         bool
 }
 
 type sendGraceTickMsg struct{}
+type shellUpdateCheckMsg struct {
+	latest    string
+	hasUpdate bool
+}
+type shellUpdateDoneMsg struct {
+	msg string
+	err error
+}
 
 type shellOutcome struct {
 	convID           string
@@ -269,9 +287,17 @@ func NewShellModel(cfg ShellConfig) *ShellModel {
 	}
 }
 
-// Init starts the spinner tick.
+// Init starts the spinner tick and a silent background release check.
 func (m *ShellModel) Init() tea.Cmd {
-	return m.spinner.Tick
+	cmds := []tea.Cmd{m.spinner.Tick}
+	if m.cfg.CheckUpdate != nil {
+		fn := m.cfg.CheckUpdate
+		cmds = append(cmds, func() tea.Msg {
+			tag, ok := fn(context.Background())
+			return shellUpdateCheckMsg{latest: tag, hasUpdate: ok}
+		})
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update handles terminal, spinner, async stream/event and key messages.
@@ -312,6 +338,21 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.drawer.Emit(EngineEvent(msg))
 		}
 		return m, m.waitAsyncCmd()
+	case shellUpdateCheckMsg:
+		if msg.hasUpdate && msg.latest != "" {
+			m.updateTag = msg.latest
+		}
+		return m, nil
+	case shellUpdateDoneMsg:
+		m.updating = false
+		if msg.err != nil {
+			m.transcript = append(m.transcript, "update error: "+msg.err.Error())
+		} else {
+			m.transcript = append(m.transcript, msg.msg)
+			m.updateTag = ""
+		}
+		m.refreshViewport(true)
+		return m, nil
 	case shellProviderTestMsg:
 		m.providersMsg = fmt.Sprintf("%s: %s", msg.name, msg.msg)
 		return m, nil
@@ -366,13 +407,35 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // appendAssistant renders the optional muted context pill and the Markdown reply.
 // Raw packed prompt text is never added to the transcript.
 func (m *ShellModel) appendAssistant(answer, footer string) {
+	cw := m.mainContentWidth()
 	if strings.TrimSpace(footer) != "" {
-		m.transcript = append(m.transcript, RenderContextPill(footer, m.cfg.Theme, m.width))
+		m.parseContextStats(footer)
+		m.transcript = append(m.transcript, RenderContextPill(footer, m.cfg.Theme, cw))
 	}
-	rendered := strings.TrimSpace(RenderMarkdown(answer, m.width, ShouldUseColor(m.cfg.Theme)))
+	rendered := strings.TrimSpace(RenderMarkdown(answer, cw, ShouldUseColor(m.cfg.Theme)))
 	if rendered != "" {
 		m.transcript = append(m.transcript, rendered)
 	}
+}
+
+func (m *ShellModel) parseContextStats(pill string) {
+	for _, seg := range strings.Split(pill, "·") {
+		s := strings.TrimSpace(seg)
+		if strings.HasSuffix(s, " tok") {
+			if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(s, " tok"))); err == nil {
+				m.lastUsedTok = n
+			}
+		} else if strings.HasSuffix(s, "% saved") {
+			num := strings.TrimSpace(strings.TrimSuffix(s, "% saved"))
+			if f, err := strconv.ParseFloat(num, 64); err == nil {
+				m.lastSavedPct = f
+			}
+		}
+	}
+}
+
+func (m *ShellModel) appendUser(val string) {
+	m.transcript = append(m.transcript, RenderUserCard(val, m.mainContentWidth(), m.cfg.Theme))
 }
 
 // startPatchReview enters inline patch review when the reply contains a diff.
@@ -499,6 +562,16 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.state = "providers"
 		case action == "orch_toggle":
 			m.orchestratorMode = m.settingsModal.OrchMode
+		case action == "orch_role_save":
+			if m.cfg.ProvidersStore != nil {
+				for _, p := range m.settingsModal.Profiles {
+					if err := m.cfg.ProvidersStore.SetRoles(p.Name, p.Roles); err != nil {
+						m.settingsModal.ErrMsg = err.Error()
+						break
+					}
+				}
+				m.reloadProfiles()
+			}
 		case strings.HasPrefix(action, "jump_chat:"):
 			id := strings.TrimPrefix(action, "jump_chat:")
 			m.settingsModal = nil
@@ -545,6 +618,15 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.state == "providers" {
 		return m.handleProvidersKey(msg)
+	}
+
+	if m.state == "idle" && m.popupMode == "" && (key == "pgup" || key == "pgdown") {
+		if key == "pgup" {
+			m.vp.ScrollUp(maxInt(m.vp.Height()/2, 3))
+		} else {
+			m.vp.ScrollDown(maxInt(m.vp.Height()/2, 3))
+		}
+		return m, nil
 	}
 
 	if m.state == "tree_picker" || m.state == "graph_view" {
@@ -1211,19 +1293,16 @@ func (m *ShellModel) acceptPopup() bool {
 }
 
 func (m *ShellModel) renderActivePopup() string {
+	cw := m.mainContentWidth()
 	switch m.popupMode {
 	case "slash":
-		items := make([]string, 0, len(m.cmdItems))
-		for _, c := range m.cmdItems {
-			items = append(items, slashLabel(c))
-		}
-		return RenderPopup("commands", items, m.popupSelected, m.width, m.cfg.Theme)
+		return RenderSlashPopup("commands", m.cmdItems, m.popupSelected, cw, m.cfg.Theme)
 	case "at":
 		items := make([]string, 0, len(m.suggestions))
 		for _, s := range m.suggestions {
 			items = append(items, "@"+s)
 		}
-		return RenderPopup("files & symbols", items, m.popupSelected, m.width, m.cfg.Theme)
+		return RenderPopup("files & symbols", items, m.popupSelected, cw, m.cfg.Theme)
 	}
 	return ""
 }
@@ -1243,12 +1322,12 @@ func (m *ShellModel) submit() tea.Cmd {
 	kind, arg := ClassifyInput(val)
 	switch kind {
 	case IntentGreeting:
-		m.transcript = append(m.transcript, "❯ "+val)
-		m.transcript = append(m.transcript, greetingText())
+		m.appendUser(val)
+		m.transcript = append(m.transcript, m.greetingReply(val))
 		m.refreshViewport(true)
 		return nil
 	case IntentStatus:
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		m.transcript = append(m.transcript, m.runCommand("status", nil))
 		m.refreshViewport(true)
 		return nil
@@ -1258,7 +1337,7 @@ func (m *ShellModel) submit() tea.Cmd {
 			m.refreshViewport(true)
 			return nil
 		}
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		m.transcript = append(m.transcript, m.runCommand("find", []string{arg}))
 		m.refreshViewport(true)
 		return nil
@@ -1268,12 +1347,12 @@ func (m *ShellModel) submit() tea.Cmd {
 			m.refreshViewport(true)
 			return nil
 		}
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		m.transcript = append(m.transcript, m.runCommand("blast", []string{arg}))
 		m.refreshViewport(true)
 		return nil
 	case IntentWhy:
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		if arg == "" {
 			m.transcript = append(m.transcript, m.runCommand("why", nil))
 		} else {
@@ -1285,7 +1364,7 @@ func (m *ShellModel) submit() tea.Cmd {
 		fields := strings.Fields(val)
 		action := strings.ToLower(fields[0])
 		rest := strings.TrimSpace(val[len(fields[0]):])
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		if action == "mcp" {
 			m.state = "mcp_menu"
 			m.mcpMsg = ""
@@ -1300,7 +1379,7 @@ func (m *ShellModel) submit() tea.Cmd {
 		m.refreshViewport(true)
 		return nil
 	default:
-		m.transcript = append(m.transcript, "❯ "+val)
+		m.appendUser(val)
 		if m.cfg.LocalOnly && (m.cfg.OnLocalAskMeta != nil || m.cfg.OnLocalAsk != nil) {
 			m.askLocal(val)
 			m.refreshViewport(true)
@@ -1320,7 +1399,80 @@ func (m *ShellModel) submit() tea.Cmd {
 }
 
 func greetingText() string {
-	return "Hi! I am ContextOS. Try 'status', 'where is <symbol>', 'who calls <symbol>', 'why <file>', or ask a question. Type / to see all commands."
+	return "Hi! I am ContextOS. Try 'explain project', 'status', 'where is <symbol>', 'who calls <symbol>', or 'why <file>'. Type / to see all commands."
+}
+
+func buildHelpGuide() string {
+	type group struct {
+		title string
+		names []string
+	}
+	groups := []group{
+		{"Explore & Wiki", []string{"/status", "/wiki", "/context", "/find", "/blast", "/why", "/verify", "/sync"}},
+		{"Git & Memory", []string{"/commit", "/save-point", "/intent", "/push"}},
+		{"AI, MCP & Orchestrator", []string{"/ai-provider", "/orchestrator", "/lanes", "/mcp", "/model", "/budget"}},
+		{"Chats & Attachments", []string{"/branch", "/open", "/back", "/main", "/threads", "/graph", "/history", "/new", "/clear", "/paste", "/attach", "/detach", "/clear-attachments"}},
+		{"System & External CLIs", []string{"/setting", "/settings", "/setup", "/update", "/doctor", "/stats", "/usage", "/clis", "/ext", "/details", "/help", "/exit"}},
+	}
+	byName := map[string]slashCommand{}
+	for _, c := range slashCommands {
+		byName[c.name] = c
+	}
+	seen := map[string]bool{}
+	var sb strings.Builder
+	sb.WriteString("**ContextOS Command Guide**\n")
+	sb.WriteString("Ask naturally (no `/` needed): `hii`, `explain project`, `what is this about`, `explain <module>`, `how to run`, `where is <symbol>`, `who calls <file>`, `recent commits`.\n")
+	for _, g := range groups {
+		sb.WriteString("\n**" + g.title + "**\n")
+		for _, n := range g.names {
+			if c, ok := byName[n]; ok {
+				seen[n] = true
+				fmt.Fprintf(&sb, "- `%s` — %s\n", slashLabel(c), c.desc)
+			}
+		}
+	}
+	// Guarantee no newly added command is ever omitted from /help.
+	var extras []slashCommand
+	for _, c := range slashCommands {
+		if !seen[c.name] {
+			extras = append(extras, c)
+		}
+	}
+	if len(extras) > 0 {
+		sb.WriteString("\n**Other**\n")
+		for _, c := range extras {
+			fmt.Fprintf(&sb, "- `%s` — %s\n", slashLabel(c), c.desc)
+		}
+	}
+	sb.WriteString("\n**Shortcuts:** `ctrl+o` details · `pgup/pgdn` scroll · `ctrl+e` edit · `alt+m` replace/amend · `ctrl+v` paste · `ctrl+]` sub-chat · `alt+←/→` back/child · `ctrl+g` main · `ctrl+t` tree · `ctrl+c` (x2) quit")
+	sb.WriteString("\n\n_Tip: run `/help <command>` for details on one command._")
+	return sb.String()
+}
+
+func (m *ShellModel) greetingReply(val string) string {
+	l := strings.ToLower(strings.Trim(strings.TrimSpace(val), "!.?"))
+	repo := m.cfg.Banner.Repo
+	if repo == "" {
+		repo = "your project"
+	}
+	switch {
+	case strings.Contains(l, "thank") || l == "thx" || l == "ty":
+		return "Anytime! Ask me anything else about " + repo + " or press / for commands."
+	case l == "bye" || l == "goodbye":
+		return "See you! Press Ctrl+C twice (or type /exit) to close ContextOS."
+	case strings.Contains(l, "how are you") || l == "how r u":
+		return fmt.Sprintf("Doing great and ready on **%s** (%s · %d files indexed). What should we look at?", repo, m.cfg.Banner.Branch, m.cfg.Banner.Files)
+	case strings.Contains(l, "who are you"):
+		return "I'm **ContextOS (`cos`)** — your local-first project memory, code graph, and AI context CLI. Right now I can answer repo questions locally with zero tokens, or connect to your AI via `/ai-provider` or `/mcp`."
+	case l == "ok" || l == "okay" || l == "cool" || l == "nice" || l == "great":
+		return "Ready whenever you are — try `explain project`, `/wiki`, or type `/` for commands."
+	case l == "help" || l == "commands" || strings.Contains(l, "what can you do") || l == "getting started" || l == "start":
+		return fmt.Sprintf("**Ready on `%s`** (%s · %d files)\n\n- **Ask naturally:** `explain project`, `explain <module>`, `where is <symbol>`, `who calls <file>`, `recent commits`\n- **Browse docs & memory:** `/wiki`, `/status`, `/why <file>`, `/blast <target>`\n- **Add AI power:** `/ai-provider` (API keys) or `/mcp` (Antigravity / Claude / Cursor)\n- **See everything:** `/help` · Press `ctrl+o` to inspect packed details · `PgUp`/`PgDn` to scroll",
+			repo, m.cfg.Banner.Branch, m.cfg.Banner.Files)
+	default:
+		return fmt.Sprintf("Hey! I'm ready on **%s** (%s · %d files).\n\nTry **`explain project`**, **`where is <symbol>`**, **`/wiki`**, or type **`/`** to browse commands. (Mode: %s)",
+			repo, m.cfg.Banner.Branch, m.cfg.Banner.Files, m.modeText())
+	}
 }
 
 func (m *ShellModel) activeMeta() AskMeta {
@@ -1427,6 +1579,9 @@ func (m *ShellModel) askLocal(query string) {
 		if m.drawer != nil {
 			m.drawer.Active = false
 			m.drawer.Summary = resp.Summary
+			if resp.ReasoningSummary != "" {
+				m.drawer.ReasoningSummary = resp.ReasoningSummary
+			}
 		}
 		if err != nil {
 			m.transcript = append(m.transcript, "error: "+err.Error())
@@ -1588,13 +1743,21 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 	}
 	switch cmd {
 	case "help":
-		var lines []string
-		lines = append(lines, "Commands:")
-		for _, c := range slashCommands {
-			label := slashLabel(c)
-			lines = append(lines, fmt.Sprintf("  %-24s %s", label, c.desc))
+		m.appendUser(val)
+		if len(args) > 0 {
+			target := "/" + strings.TrimPrefix(strings.ToLower(args[0]), "/")
+			for _, c := range slashCommands {
+				if c.name == target {
+					m.appendAssistant(fmt.Sprintf("**`%s`** — %s", slashLabel(c), c.desc), "")
+					m.refreshViewport(true)
+					return nil
+				}
+			}
+			m.appendAssistant(fmt.Sprintf("No command named `%s`. Type `/help` to list all commands.", target), "")
+			m.refreshViewport(true)
+			return nil
 		}
-		m.transcript = append(m.transcript, strings.Join(lines, "\n"))
+		m.appendAssistant(buildHelpGuide(), "")
 		m.refreshViewport(true)
 		return nil
 	case "new":
@@ -1603,9 +1766,27 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 		m.activeAnchor = ""
 		m.ConvID = fmt.Sprintf("new-%d", time.Now().UnixMilli())
 		m.convTitles[m.ConvID] = "New chat"
-		m.transcript = []string{"Started a new conversation."}
-		m.refreshViewport(true)
+		m.transcript = nil
+		m.lastUsedTok = 0
+		m.lastSavedPct = 0
+		if m.drawer != nil {
+			m.drawer.Reset()
+			m.drawer.Active = false
+		}
+		m.refreshViewport(false)
 		return nil
+	case "clear":
+		m.transcript = nil
+		m.lastUsedTok = 0
+		m.lastSavedPct = 0
+		if m.drawer != nil {
+			m.drawer.Reset()
+			m.drawer.Active = false
+		}
+		m.refreshViewport(false)
+		return nil
+	case "setup":
+		return m.handleSlash("/setting")
 	case "budget":
 		if len(args) == 0 {
 			m.transcript = append(m.transcript, fmt.Sprintf("Budget: %d", m.cfg.Budget))
@@ -1817,8 +1998,33 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 		m.transcript = append(m.transcript, "Cleared all attachments.")
 		m.refreshViewport(true)
 		return nil
+	case "update":
+		if m.updating {
+			m.transcript = append(m.transcript, "Update already running…")
+			m.refreshViewport(true)
+			return nil
+		}
+		if m.cfg.OnUpdate == nil {
+			m.transcript = append(m.transcript, "Run `cos update` from your terminal to install the latest release.")
+			m.refreshViewport(true)
+			return nil
+		}
+		m.updating = true
+		m.transcript = append(m.transcript, "Checking & downloading latest ContextOS release…")
+		m.refreshViewport(true)
+		fn := m.cfg.OnUpdate
+		return func() tea.Msg {
+			msg, err := fn(context.Background())
+			return shellUpdateDoneMsg{msg: msg, err: err}
+		}
+	case "wiki":
+		m.appendUser(val)
+		ans := m.runCommand("wiki", args)
+		m.appendAssistant(ans, "")
+		m.refreshViewport(true)
+		return nil
 	case "context", "find", "blast", "why", "verify":
-		if len(args) == 0 {
+		if cmd != "why" && len(args) == 0 {
 			for _, c := range slashCommands {
 				if c.name == "/"+cmd {
 					m.transcript = append(m.transcript, fmt.Sprintf("Usage: %s %s", c.name, c.usage))
@@ -1827,8 +2033,13 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 				}
 			}
 		}
-		joined := strings.Join(args, " ")
-		m.transcript = append(m.transcript, m.runCommand(cmd, []string{joined}))
+		m.appendUser(val)
+		if cmd == "why" && len(args) == 0 {
+			m.appendAssistant(m.runCommand("why", nil), "")
+		} else {
+			joined := strings.Join(args, " ")
+			m.appendAssistant(m.runCommand(cmd, []string{joined}), "")
+		}
 		m.refreshViewport(true)
 		return nil
 	default:
@@ -1879,27 +2090,62 @@ func (m *ShellModel) isOverlayState() bool {
 	return false
 }
 
-func (m *ShellModel) viewportHeight() int {
-	h := m.height - 6
-	if m.width < 72 {
-		h -= 1
-	}
-	h -= m.popupRowCount()
-	if m.state == "reviewing_patch" {
-		h -= m.reviewLineCount()
-	}
-	if h < 1 {
-		h = 1
-	}
-	return h
+func (m *ShellModel) showSidebar() bool {
+	return m.width >= 112 && !m.isOverlayState() && len(m.parentStack) == 0 && len(m.transcript) > 0
 }
 
-func (m *ShellModel) refreshViewport(scrollToBottom bool) {
+func (m *ShellModel) mainContentWidth() int {
 	w := m.width
 	if w <= 0 {
 		w = 80
 	}
-	m.vp.SetWidth(w)
+	if m.showSidebar() {
+		return w - 30
+	}
+	return w
+}
+
+func (m *ShellModel) viewportHeight() int {
+	h := m.height
+	if h <= 0 {
+		h = 24
+	}
+	// Exact chrome height so header and previous messages are never clipped:
+	// header (2 lines) + composer rounded box (5 lines) + footer hint (1 line) = 8.
+	chrome := 8
+	if m.drawer != nil {
+		if d := m.drawer.Render(m.mainContentWidth(), m.cfg.Theme); d != "" {
+			chrome += strings.Count(d, "\n") + 1
+		}
+	}
+	if p := m.renderActivePopup(); p != "" {
+		chrome += strings.Count(p, "\n") + 1
+	}
+	if b := RenderEditBanner(m.editState, m.mainContentWidth(), m.cfg.Theme); b != "" {
+		chrome += strings.Count(b, "\n") + 1
+	}
+	if c := RenderAttachmentChips(m.attachments, m.mainContentWidth(), m.cfg.Theme); c != "" {
+		chrome += strings.Count(c, "\n") + 1
+	}
+	if m.state == "reviewing_patch" {
+		chrome += m.reviewLineCount()
+	}
+	if m.state == "send_grace" {
+		chrome += 1
+	}
+	if m.state == "thinking" || m.state == "streaming" {
+		chrome += 1
+	}
+	avail := h - chrome
+	if avail < 3 {
+		avail = 3
+	}
+	return avail
+}
+
+func (m *ShellModel) refreshViewport(scrollToBottom bool) {
+	cw := m.mainContentWidth()
+	m.vp.SetWidth(cw)
 	m.vp.SetHeight(m.viewportHeight())
 	body := m.transcript
 	if children := m.convChildren[m.ConvID]; len(children) > 0 {
@@ -1911,7 +2157,7 @@ func (m *ShellModel) refreshViewport(scrollToBottom bool) {
 			}
 			titles = append(titles, t)
 		}
-		body = append(append([]string{}, body...), RenderSideChatMarker(titles, w, m.cfg.Theme))
+		body = append(append([]string{}, body...), RenderSideChatMarker(titles, cw, m.cfg.Theme))
 	}
 	m.vp.SetContent(strings.Join(body, "\n"))
 	if scrollToBottom {
@@ -1972,47 +2218,50 @@ func (m *ShellModel) renderMcpMenu() string {
 	return styleFor(PaletteFor(m.cfg.Theme).Primary, ShouldUseColor(m.cfg.Theme)).Render(strings.Join(lines, "\n"))
 }
 
-// View renders the shell screen.
+// View renders the shell screen inside a clean full-screen terminal view.
 func (m *ShellModel) View() tea.View {
 	w := m.width
 	if w <= 0 {
 		w = 80
 	}
-	var parts []string
-	parts = append(parts, RenderStatusBar(w, m.statusBarInfo()))
+	sidebar := m.showSidebar()
+	cw := m.mainContentWidth()
+	chatTitle := m.convTitles[m.ConvID]
+	info := m.statusBarInfo()
 
+	var mainParts []string
 	if m.isOverlayState() {
 		switch m.state {
 		case "mcp_menu":
-			parts = append(parts, m.renderMcpMenu())
+			mainParts = append(mainParts, m.renderMcpMenu())
 		case "providers":
-			parts = append(parts, RenderProvidersView(m.profiles, m.selectedProvider, w, m.cfg.Theme))
+			mainParts = append(mainParts, RenderProvidersView(m.profiles, m.selectedProvider, cw, m.cfg.Theme))
 			if m.providersMsg != "" {
-				parts = append(parts, m.providersMsg)
+				mainParts = append(mainParts, m.providersMsg)
 			}
 		case "provider_form":
 			if m.providerForm != nil {
-				parts = append(parts, RenderProviderForm(m.providerForm, w, m.cfg.Theme))
+				mainParts = append(mainParts, RenderProviderForm(m.providerForm, cw, m.cfg.Theme))
 			}
 		case "tree_picker":
-			parts = append(parts, RenderTreePicker(m.treeNodes, m.ConvID, m.treeSelected, w, m.cfg.Theme))
+			mainParts = append(mainParts, RenderTreePicker(m.treeNodes, m.ConvID, m.treeSelected, cw, m.cfg.Theme))
 		case "graph_view":
-			parts = append(parts, RenderGraphView(m.treeNodes, w, m.cfg.Theme))
+			mainParts = append(mainParts, RenderGraphView(m.treeNodes, cw, m.cfg.Theme))
 		case "lanes_view":
 			if m.lanes != nil {
-				parts = append(parts, m.lanes.Render(w))
+				mainParts = append(mainParts, m.lanes.Render(cw))
 			}
 		case "commit_modal":
 			if m.commitModal != nil {
-				parts = append(parts, m.commitModal.Render(w, m.cfg.Theme))
+				mainParts = append(mainParts, m.commitModal.Render(cw, m.cfg.Theme))
 			}
 		case "settings_modal":
 			if m.settingsModal != nil {
-				parts = append(parts, m.settingsModal.Render(w, m.cfg.Theme))
+				mainParts = append(mainParts, m.settingsModal.Render(cw, m.cfg.Theme))
 			}
 		case "confirm_modal":
 			if m.confirmModal != nil {
-				parts = append(parts, m.confirmModal.Render(w, m.cfg.Theme))
+				mainParts = append(mainParts, m.confirmModal.Render(cw, m.cfg.Theme))
 			}
 		}
 	} else if len(m.parentStack) > 0 {
@@ -2032,8 +2281,8 @@ func (m *ShellModel) View() tea.View {
 		parentID := m.parentStack[len(m.parentStack)-1]
 		parentBody := strings.Join(m.convTranscripts[parentID], "\n")
 		childBody := strings.Join(m.transcript, "\n")
-		parts = append(parts, RenderHorizontal(HorizontalState{
-			Width:       w,
+		mainParts = append(mainParts, RenderHorizontal(HorizontalState{
+			Width:       cw,
 			Depth:       len(m.parentStack),
 			Breadcrumbs: crumbs,
 			ParentTitle: m.convTitles[parentID],
@@ -2042,21 +2291,25 @@ func (m *ShellModel) View() tea.View {
 			ChildBody:   childBody,
 			Theme:       m.cfg.Theme,
 		}))
+	} else if len(m.transcript) == 0 && m.state == "idle" {
+		mainParts = append(mainParts, RenderWelcomeScreen(cw, m.viewportHeight(), m.cfg.Banner, m.modeText(), m.updateTag, m.cfg.Theme))
 	} else {
+		m.vp.SetWidth(cw)
+		m.vp.SetHeight(m.viewportHeight())
 		if v := m.vp.View(); strings.TrimSpace(v) != "" {
-			parts = append(parts, v)
+			mainParts = append(mainParts, v)
 		}
 	}
 
 	if m.state == "reviewing_patch" {
-		parts = append(parts, m.reviewText())
+		mainParts = append(mainParts, m.reviewText())
 	}
 
 	drawerShown := ""
 	if m.drawer != nil {
-		drawerShown = m.drawer.Render(w, m.cfg.Theme)
+		drawerShown = m.drawer.Render(cw, m.cfg.Theme)
 		if drawerShown != "" {
-			parts = append(parts, drawerShown)
+			mainParts = append(mainParts, drawerShown)
 		}
 	}
 
@@ -2065,33 +2318,45 @@ func (m *ShellModel) View() tea.View {
 		if rem < 0 {
 			rem = 0
 		}
-		bar := RenderTokenBar(int(m.graceDuration-rem), int(m.graceDuration), minInt(w, 40))
+		bar := RenderTokenBar(int(m.graceDuration-rem), int(m.graceDuration), minInt(cw, 40))
 		line := fmt.Sprintf("Holding before send · %s · ctrl+e edit · enter send now · esc cancel", bar)
-		parts = append(parts, styleFor(PaletteFor(m.cfg.Theme).Warning, ShouldUseColor(m.cfg.Theme)).Render(truncate(line, w)))
+		mainParts = append(mainParts, styleFor(PaletteFor(m.cfg.Theme).Warning, ShouldUseColor(m.cfg.Theme)).Render(truncate(line, cw)))
 	}
 	if m.state == "thinking" || m.state == "streaming" {
 		if m.state == "thinking" && drawerShown == "" {
-			parts = append(parts, fmt.Sprintf("%s thinking (%dms)", m.spinner.View(), time.Since(m.startTime).Milliseconds()))
+			mainParts = append(mainParts, fmt.Sprintf("%s thinking (%dms)", m.spinner.View(), time.Since(m.startTime).Milliseconds()))
 		} else if m.state == "streaming" && m.streaming != "" {
-			parts = append(parts, "cos> "+m.streaming)
+			mainParts = append(mainParts, m.streaming)
 		}
 	}
 	if p := m.renderActivePopup(); p != "" {
-		parts = append(parts, p)
+		mainParts = append(mainParts, p)
 	}
-	if b := RenderEditBanner(m.editState, w, m.cfg.Theme); b != "" {
-		parts = append(parts, b)
+	if b := RenderEditBanner(m.editState, cw, m.cfg.Theme); b != "" {
+		mainParts = append(mainParts, b)
 	}
-	if c := RenderAttachmentChips(m.attachments, w, m.cfg.Theme); c != "" {
-		parts = append(parts, c)
+	if c := RenderAttachmentChips(m.attachments, cw, m.cfg.Theme); c != "" {
+		mainParts = append(mainParts, c)
 	}
-	parts = append(parts, "❯ "+m.input)
-	hint := "enter send · ctrl+e edit · ctrl+v paste · / cmds · @ files · ctrl+o details · ctrl+c quit"
-	if Breakpoint(w) == "compact" {
-		hint = "enter · ctrl+e · ctrl+v · / · ctrl+o"
+	mainParts = append(mainParts, RenderComposerBox(m.input, m.modeText(), m.cfg.Model, m.cfg.Budget, cw, m.cfg.Theme))
+	hint := "enter send · pgup/pgdn scroll · / cmds · @ files · ctrl+o details · ctrl+e edit · ctrl+c quit"
+	if Breakpoint(cw) == "compact" {
+		hint = "enter · / · ctrl+o · ctrl+c"
 	}
-	parts = append(parts, styleFor(PaletteFor(m.cfg.Theme).Muted, ShouldUseColor(m.cfg.Theme)).Render(hint))
-	return tea.NewView(strings.Join(parts, "\n"))
+	mainParts = append(mainParts, styleFor(PaletteFor(m.cfg.Theme).Muted, ShouldUseColor(m.cfg.Theme)).Render(hint))
+
+	body := strings.Join(mainParts, "\n")
+	if sidebar {
+		side := RenderContextSidebar(28, maxInt(m.height-2, 10), chatTitle, m.lastUsedTok, m.cfg.Budget, m.lastSavedPct, info, m.updateTag, m.cfg.Theme)
+		left := lipgloss.NewStyle().Width(cw).Render(body)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, left, "  ", side)
+	}
+
+	header := RenderHeaderBar(w, info, chatTitle, m.updateTag, m.cfg.Theme)
+	view := tea.NewView(header + "\n" + body)
+	view.AltScreen = true
+	view.WindowTitle = "ContextOS · " + info.Repo
+	return view
 }
 
 func (m *ShellModel) reloadProfiles() {

@@ -3,6 +3,8 @@ package ui
 import (
 	"fmt"
 	"strings"
+
+	"charm.land/lipgloss/v2"
 )
 
 // BannerInfo is shown in the compact startup banner.
@@ -219,14 +221,37 @@ func RenderContextPill(text string, theme string, width int) string {
 	return styleFor(pal.Muted, ShouldUseColor(theme)).Render(text)
 }
 
-// RenderPopup renders a floating selection menu directly above the input box
-// for both / commands and @ files/symbols. It shows at most 6 rows and scrolls
-// the window to keep the selected row visible.
+// RenderPopup renders a floating rounded selection menu directly above the
+// composer box for @ files/symbols. Shows at most 8 rows with a full-width
+// highlighted active row.
 func RenderPopup(title string, items []string, selected int, width int, theme string) string {
+	rows := make([]popupRow, len(items))
+	for i, it := range items {
+		rows[i] = popupRow{name: it}
+	}
+	return renderPopupRows(title, rows, selected, width, theme)
+}
+
+type popupRow struct {
+	name string
+	desc string
+}
+
+// RenderSlashPopup renders an OpenCode-style two-column command menu with a
+// full-width emerald highlight bar on the active row.
+func RenderSlashPopup(title string, cmds []slashCommand, selected int, width int, theme string) string {
+	rows := make([]popupRow, len(cmds))
+	for i, c := range cmds {
+		rows[i] = popupRow{name: c.name, desc: c.desc}
+	}
+	return renderPopupRows(title, rows, selected, width, theme)
+}
+
+func renderPopupRows(title string, items []popupRow, selected int, width int, theme string) string {
 	if len(items) == 0 {
 		return ""
 	}
-	const maxRows = 6
+	const maxRows = 8
 	if selected < 0 {
 		selected = 0
 	}
@@ -244,47 +269,91 @@ func RenderPopup(title string, items []string, selected int, width int, theme st
 	rows := items[start:end]
 	pal := PaletteFor(theme)
 	useColor := ShouldUseColor(theme)
-	inner := 0
+
+	boxW := width
+	if boxW < 36 {
+		boxW = 36
+	}
+	inner := boxW - 4
+	nameCol := 18
+	if inner < 40 {
+		nameCol = 14
+	}
+	hasDesc := false
 	for _, r := range rows {
-		if l := lipglossWidth(r); l > inner {
-			inner = l
+		if r.desc != "" {
+			hasDesc = true
+			break
 		}
 	}
-	if inner < 12 {
-		inner = 12
-	}
-	maxInner := width - 4
-	if maxInner < 10 {
-		maxInner = 10
-	}
-	if inner > maxInner {
-		inner = maxInner
-	}
-	boxW := inner + 4
-	title = truncate(title, boxW-4)
-	topFill := boxW - 4 - lipglossWidth(title)
-	if topFill < 0 {
-		topFill = 0
-	}
-	var sb strings.Builder
-	sb.WriteString("╭─ " + title + " " + strings.Repeat("─", topFill) + "╮\n")
+
+	var renderedRows []string
 	for i, r := range rows {
 		idx := start + i
-		mark := "  "
-		label := r
-		if idx == selected {
-			mark = "▸ "
+		isActive := idx == selected
+		var line string
+		if hasDesc {
+			descW := inner - nameCol - 3
+			if descW < 8 {
+				descW = 8
+			}
+			left := padRight(truncate(r.name, nameCol), nameCol)
+			right := padRight(truncate(r.desc, descW), descW)
+			if isActive && useColor {
+				line = lipgloss.NewStyle().
+					Width(inner).
+					Background(lipgloss.Color(pal.Primary)).
+					Foreground(lipgloss.Color("#04150a")).
+					Bold(true).
+					Render(" " + left + " " + right)
+			} else if isActive {
+				line = "▸ " + left + " " + right
+			} else if useColor {
+				line = " " + styleFor(pal.Text, true).Render(left) + " " + styleFor(pal.Muted, true).Render(right)
+			} else {
+				line = "  " + left + " " + right
+			}
+		} else {
+			txt := padRight(truncate(r.name, inner-2), inner-2)
+			if isActive && useColor {
+				line = lipgloss.NewStyle().
+					Width(inner).
+					Background(lipgloss.Color(pal.Primary)).
+					Foreground(lipgloss.Color("#04150a")).
+					Bold(true).
+					Render(" " + txt)
+			} else if isActive {
+				line = "▸ " + txt
+			} else {
+				line = "  " + txt
+			}
 		}
-		label = truncate(label, inner-2)
-		text := mark + padRight(label, inner-2)
-		if idx == selected {
-			// Keep the visible width stable when styling adds ANSI codes.
-			text = mark + styleFor(pal.Primary, useColor).Bold(true).Render(padRight(label, inner-2))
-		}
-		sb.WriteString("│ " + text + " │\n")
+		renderedRows = append(renderedRows, line)
 	}
-	sb.WriteString("╰" + strings.Repeat("─", boxW-2) + "╯")
-	return sb.String()
+
+	body := strings.Join(renderedRows, "\n")
+	if !useColor {
+		topTitle := " " + truncate(title, boxW-6) + " "
+		fill := boxW - 3 - lipglossWidth(topTitle)
+		if fill < 0 {
+			fill = 0
+		}
+		var sb strings.Builder
+		sb.WriteString("╭─" + topTitle + strings.Repeat("─", fill) + "╮\n")
+		for _, ln := range renderedRows {
+			sb.WriteString("│ " + padRight(truncate(ln, inner), inner) + " │\n")
+		}
+		sb.WriteString("╰" + strings.Repeat("─", boxW-2) + "╯")
+		return sb.String()
+	}
+
+	return lipgloss.NewStyle().
+		Width(boxW-2).
+		Padding(0, 1).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color(pal.Border)).
+		Background(lipgloss.Color(pal.Surface)).
+		Render(body)
 }
 
 func commaInt(n int) string {

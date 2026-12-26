@@ -44,6 +44,23 @@ func Catalog(provider string) ProviderCatalog {
 				{ID: "custom", Label: "Custom model..."},
 			},
 		}
+	case "openrouter":
+		return ProviderCatalog{
+			Default: "openrouter/free",
+			Options: []ModelOption{
+				{ID: "openrouter/free", Label: "openrouter/free (free tier)"},
+				{ID: "custom", Label: "Custom model..."},
+			},
+		}
+	case "groq":
+		return ProviderCatalog{
+			Default: "llama-3.3-70b-versatile",
+			Options: []ModelOption{
+				{ID: "llama-3.3-70b-versatile", Label: "llama-3.3-70b-versatile (free tier)"},
+				{ID: "llama-3.1-8b-instant", Label: "llama-3.1-8b-instant (fast)"},
+				{ID: "custom", Label: "Custom model..."},
+			},
+		}
 	default:
 		return ProviderCatalog{Default: "", Options: []ModelOption{{ID: "custom", Label: "Custom model..."}}}
 	}

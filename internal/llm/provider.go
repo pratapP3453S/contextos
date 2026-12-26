@@ -79,10 +79,22 @@ func NewProvider(cfg config.Config) (Provider, error) {
 			return nil, errors.New("OPENAI_API_KEY is not set; export it or run 'cos setup'")
 		}
 		return NewOpenAI(key, cfg.Model), nil
+	case "openrouter":
+		key := os.Getenv("OPENROUTER_API_KEY")
+		if key == "" {
+			return nil, errors.New("OPENROUTER_API_KEY is not set; get a free key at https://openrouter.ai/keys")
+		}
+		return NewOpenRouter(key, cfg.Model), nil
+	case "groq":
+		key := os.Getenv("GROQ_API_KEY")
+		if key == "" {
+			return nil, errors.New("GROQ_API_KEY is not set; get a free key at https://console.groq.com/keys")
+		}
+		return NewGroq(key, cfg.Model), nil
 	case "mock":
 		return NewMockProvider(), nil
 	default:
-		return nil, fmt.Errorf("unknown provider %q (use gemini, anthropic, openai, or mock)", cfg.Provider)
+		return nil, fmt.Errorf("unknown provider %q (use gemini, anthropic, openai, openrouter, groq, or mock)", cfg.Provider)
 	}
 }
 

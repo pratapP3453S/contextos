@@ -20,6 +20,7 @@ import (
 	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/verify"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 	"github.com/spf13/cobra"
 )
 
@@ -489,6 +490,16 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	result.InTokens = resp.InTokens
 	result.OutTokens = resp.OutTokens
 	result.LatencyMs = resp.LatencyMs
+
+	// Progressively build local Q&A knowledge for future zero-token offline lookups:
+	// save ONLY clean general/explanation answers (never code patches or error replies).
+	if !opts.DryRun && opts.AmendDraft == "" && verify.ExtractDiffFromResponse(resp.Content) == "" && isKnowledgeWorthyQuestion(opts.Query) {
+		targetMod := ""
+		if len(compiled.Anchors) > 0 {
+			targetMod = compiled.Anchors[0]
+		}
+		_ = wiki.SaveQANote(ctx, db, opts.Repo, opts.Query, resp.Content, targetMod, cfg.Provider)
+	}
 
 	turn, err := db.SaveTurnWithIDs(ctx, store.SaveTurnInput{
 		ConversationID:   convID,

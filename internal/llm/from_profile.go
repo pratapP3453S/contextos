@@ -26,6 +26,16 @@ func NewProviderFromProfile(p config.ProviderProfile, secret string) (Provider, 
 			return nil, errors.New("OPENAI_API_KEY is not set")
 		}
 		return NewOpenAI(secret, p.Model), nil
+	case "openrouter":
+		if secret == "" {
+			return nil, errors.New("OPENROUTER_API_KEY is not set")
+		}
+		return NewOpenRouter(secret, p.Model), nil
+	case "groq":
+		if secret == "" {
+			return nil, errors.New("GROQ_API_KEY is not set")
+		}
+		return NewGroq(secret, p.Model), nil
 	case "mock":
 		return NewMockProvider(), nil
 	default:

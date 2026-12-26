@@ -12,12 +12,13 @@ import (
 	"time"
 )
 
-// OpenAI calls the OpenAI Chat Completions API.
+// OpenAI calls the OpenAI Chat Completions API (and compatible endpoints like OpenRouter and Groq).
 type OpenAI struct {
-	APIKey  string
-	Model   string
-	BaseURL string
-	Client  *http.Client
+	APIKey       string
+	Model        string
+	BaseURL      string
+	ProviderName string
+	Client       *http.Client
 }
 
 // NewOpenAI returns an OpenAI provider with default base URL.
@@ -25,11 +26,32 @@ func NewOpenAI(apiKey, model string) *OpenAI {
 	if model == "" {
 		model = "gpt-4o-mini"
 	}
-	return &OpenAI{APIKey: apiKey, Model: model, BaseURL: "https://api.openai.com", Client: newHTTPClient()}
+	return &OpenAI{APIKey: apiKey, Model: model, BaseURL: "https://api.openai.com", ProviderName: "openai", Client: newHTTPClient()}
 }
 
-// Name returns "openai".
-func (o *OpenAI) Name() string { return "openai" }
+// NewOpenRouter returns an OpenRouter provider (supports free-tier router "openrouter/free").
+func NewOpenRouter(apiKey, model string) *OpenAI {
+	if model == "" {
+		model = "openrouter/free"
+	}
+	return &OpenAI{APIKey: apiKey, Model: model, BaseURL: "https://openrouter.ai/api", ProviderName: "openrouter", Client: newHTTPClient()}
+}
+
+// NewGroq returns a Groq provider (fast OpenAI-compatible free tier).
+func NewGroq(apiKey, model string) *OpenAI {
+	if model == "" {
+		model = "llama-3.3-70b-versatile"
+	}
+	return &OpenAI{APIKey: apiKey, Model: model, BaseURL: "https://api.groq.com/openai", ProviderName: "groq", Client: newHTTPClient()}
+}
+
+// Name returns the configured provider name (defaults to "openai").
+func (o *OpenAI) Name() string {
+	if o.ProviderName != "" {
+		return o.ProviderName
+	}
+	return "openai"
+}
 
 type openAIRequest struct {
 	Model       string  `json:"model"`
@@ -110,14 +132,14 @@ func (o *OpenAI) Generate(ctx context.Context, req Request) (Response, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return Response{}, fmt.Errorf("openai API error (status %d): %s", resp.StatusCode, redactKey(strings.TrimSpace(string(msg)), o.APIKey))
+		return Response{}, fmt.Errorf("%s API error (status %d): %s", o.Name(), resp.StatusCode, redactKey(strings.TrimSpace(string(msg)), o.APIKey))
 	}
 
 	out := Response{Model: model}
 	if !streaming {
 		var or openAIResponse
 		if err := json.NewDecoder(resp.Body).Decode(&or); err != nil {
-			return Response{}, fmt.Errorf("openai decode error: %w", err)
+			return Response{}, fmt.Errorf("%s decode error: %w", o.Name(), err)
 		}
 		if len(or.Choices) > 0 {
 			out.Content = or.Choices[0].Message.Content

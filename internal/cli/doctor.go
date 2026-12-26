@@ -126,6 +126,10 @@ func apiKeyEnvForProvider(provider string) string {
 		return "ANTHROPIC_API_KEY"
 	case "openai":
 		return "OPENAI_API_KEY"
+	case "openrouter":
+		return "OPENROUTER_API_KEY"
+	case "groq":
+		return "GROQ_API_KEY"
 	case "mock":
 		return ""
 	default:
