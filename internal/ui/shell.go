@@ -1611,6 +1611,13 @@ func (m *ShellModel) askLocal(query string) {
 			m.transcript = append(m.transcript, "error: "+err.Error())
 			return
 		}
+		if resp.ConversationID != "" && (m.ConvID == "" || m.ConvID == "main" || strings.HasPrefix(m.ConvID, "new-")) {
+			oldID := m.ConvID
+			m.ConvID = resp.ConversationID
+			if t := m.convTitles[oldID]; t != "" && m.convTitles[m.ConvID] == "" {
+				m.convTitles[m.ConvID] = t
+			}
+		}
 		m.appendAssistant(resp.Answer, resp.ContextPill)
 		return
 	}
@@ -2089,7 +2096,15 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 			m.appendAssistant(m.runCommand("why", nil), "")
 		} else {
 			joined := strings.Join(args, " ")
-			m.appendAssistant(m.runCommand(cmd, []string{joined}), "")
+			out := m.runCommand(cmd, []string{joined})
+			pill := ""
+			if cmd == "context" && strings.HasPrefix(out, "context: ") {
+				if nl := strings.IndexByte(out, '\n'); nl >= 0 {
+					pill = strings.TrimSpace(out[:nl])
+					out = strings.TrimSpace(out[nl+1:])
+				}
+			}
+			m.appendAssistant(out, pill)
 		}
 		m.refreshViewport(true)
 		return nil
@@ -2162,8 +2177,8 @@ func (m *ShellModel) viewportHeight() int {
 		h = 24
 	}
 	// Exact chrome height so header and previous messages are never clipped:
-	// header (2 lines) + composer rounded box (5 lines) + footer hint (1 line) = 8.
-	chrome := 8
+	// header (2) + composer rounded box (5) + footer hint (1) + 1 safety row = 9.
+	chrome := 9
 	if m.drawer != nil {
 		if d := m.drawer.Render(m.mainContentWidth(), m.cfg.Theme); d != "" {
 			chrome += strings.Count(d, "\n") + 1
@@ -2437,7 +2452,7 @@ func (m *ShellModel) View() tea.View {
 
 	body := strings.Join(mainParts, "\n")
 	if sidebar {
-		side := RenderContextSidebar(28, maxInt(m.height-2, 10), chatTitle, m.lastUsedTok, m.cfg.Budget, m.lastSavedPct, info, m.updateTag, m.cfg.Theme)
+		side := RenderContextSidebar(28, maxInt(m.height-4, 4), chatTitle, m.lastUsedTok, m.cfg.Budget, m.lastSavedPct, info, m.updateTag, m.cfg.Theme)
 		left := lipgloss.NewStyle().Width(cw).Render(body)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, "  ", side)
 	}

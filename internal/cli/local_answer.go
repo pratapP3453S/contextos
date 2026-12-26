@@ -456,7 +456,7 @@ func renderProjectFlowDiagram(pk wiki.ProjectKnowledge, hasPK bool) string {
 			if i >= 5 {
 				break
 			}
-			lines = append(lines, fmt.Sprintf("  ╭─ %s ─╮ ──(%d)──► ╭─ %s ─╮", shortModLabel(e.From), e.Count, shortModLabel(e.To)))
+			lines = append(lines, fmt.Sprintf("  [ %s ] --(%d)--> [ %s ]", shortModLabel(e.From), e.Count, shortModLabel(e.To)))
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -466,7 +466,7 @@ func renderProjectFlowDiagram(pk wiki.ProjectKnowledge, hasPK bool) string {
 			if i >= 4 {
 				break
 			}
-			boxes = append(boxes, "╭─ "+shortModLabel(w.Path)+" ─╮")
+			boxes = append(boxes, "[ "+shortModLabel(w.Path)+" ]")
 		}
 		return "  " + strings.Join(boxes, "   ")
 	}
@@ -480,23 +480,26 @@ func formatModuleKnowledgeAnswer(mod wiki.ModuleKnowledge) (string, string) {
 		sb.WriteString(" · " + strings.Join(mod.Roles, ", "))
 	}
 	sb.WriteString(")\n")
+	if strings.TrimSpace(mod.Description) != "" {
+		sb.WriteString("\n" + mod.Description + "\n")
+	}
 
 	if len(mod.UsedBy) > 0 || len(mod.DependsOn) > 0 {
-		in := "(entry)"
+		in := "entry"
 		if len(mod.UsedBy) > 0 {
 			in = shortModLabel(mod.UsedBy[0])
 			if len(mod.UsedBy) > 1 {
 				in += fmt.Sprintf(" +%d", len(mod.UsedBy)-1)
 			}
 		}
-		out := "(leaf)"
+		out := "leaf"
 		if len(mod.DependsOn) > 0 {
 			out = shortModLabel(mod.DependsOn[0])
 			if len(mod.DependsOn) > 1 {
 				out += fmt.Sprintf(" +%d", len(mod.DependsOn)-1)
 			}
 		}
-		sb.WriteString(fmt.Sprintf("\n```text\n  [%s] ──► ╭─ %s ─╮ ──► [%s]\n```\n", in, shortModLabel(mod.Name), out))
+		sb.WriteString(fmt.Sprintf("\n```text\n  [%s] --> [ %s ] --> [%s]\n```\n", in, shortModLabel(mod.Name), out))
 	}
 	if len(mod.KeyFiles) > 0 {
 		sb.WriteString("\n**Key files**\n")
@@ -563,14 +566,23 @@ func buildModulesAnswer(repo string, pk wiki.ProjectKnowledge, hasPK bool) (stri
 }
 
 func listKnowledgeModuleNames(repo string, pk wiki.ProjectKnowledge, hasPK bool) []string {
+	var raw []string
 	if hasPK && len(pk.Modules) > 0 {
-		out := make([]string, 0, len(pk.Modules))
 		for _, m := range pk.Modules {
-			out = append(out, m.Name)
+			raw = append(raw, m.Name)
 		}
-		return out
+	} else {
+		raw = listWikiModules(repo)
 	}
-	return listWikiModules(repo)
+	var out []string
+	for _, name := range raw {
+		l := strings.ToLower(strings.TrimSpace(name))
+		if l == "." || l == "" || l == "context" || strings.HasPrefix(l, "context/") || l == "docs" || strings.HasPrefix(l, "docs/") {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func findKnowledgeModule(pk wiki.ProjectKnowledge, topic string) (wiki.ModuleKnowledge, bool) {
@@ -616,18 +628,20 @@ func readFirstReadmeParagraph(repo string) string {
 		}
 		var para []string
 		for _, ln := range strings.Split(string(data), "\n") {
-			t := strings.TrimSpace(ln)
+			t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "> "))
 			if t == "" {
 				if len(para) > 0 {
 					break
 				}
 				continue
 			}
+			tl := strings.ToLower(t)
 			if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "![") || strings.HasPrefix(t, "---") ||
-				strings.HasPrefix(t, "```") || strings.HasPrefix(t, "<") {
+				strings.HasPrefix(t, "```") || strings.HasPrefix(t, "<") || strings.HasPrefix(t, "|") ||
+				strings.Contains(tl, "read this file first") || strings.Contains(tl, "read this first") {
 				continue
 			}
-			para = append(para, strings.TrimPrefix(t, "> "))
+			para = append(para, t)
 			if len(strings.Join(para, " ")) > 240 {
 				break
 			}

@@ -22,15 +22,16 @@ type WorkspaceEntry struct {
 
 // ModuleKnowledge summarizes one logical module/feature deterministically.
 type ModuleKnowledge struct {
-	Name       string   `json:"name"`
-	Slug       string   `json:"slug"`
-	FileCount  int      `json:"file_count"`
-	KeyFiles   []string `json:"key_files,omitempty"`
-	Roles      []string `json:"roles,omitempty"`
-	TopSymbols []string `json:"top_symbols,omitempty"`
-	DependsOn  []string `json:"depends_on,omitempty"`
-	UsedBy     []string `json:"used_by,omitempty"`
-	Docs       []string `json:"docs,omitempty"`
+	Name        string   `json:"name"`
+	Slug        string   `json:"slug"`
+	Description string   `json:"description,omitempty"`
+	FileCount   int      `json:"file_count"`
+	KeyFiles    []string `json:"key_files,omitempty"`
+	Roles       []string `json:"roles,omitempty"`
+	TopSymbols  []string `json:"top_symbols,omitempty"`
+	DependsOn   []string `json:"depends_on,omitempty"`
+	UsedBy      []string `json:"used_by,omitempty"`
+	Docs        []string `json:"docs,omitempty"`
 }
 
 // FlowEdge captures a cross-module dependency link for terminal diagrams.
@@ -114,20 +115,38 @@ func buildAndWriteKnowledge(
 	var entrypoints []string
 	for _, m := range modNames {
 		files := modFiles[m]
-		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		// Prioritize production entry/controller/service/domain files ahead of tests & __qa__.
+		sort.Slice(files, func(i, j int) bool {
+			ri, rj := knowledgeFileRank(files[i].Path), knowledgeFileRank(files[j].Path)
+			if ri != rj {
+				return ri < rj
+			}
+			return files[i].Path < files[j].Path
+		})
 
 		roleSet := map[string]bool{}
 		var keyFiles []string
 		var topSyms []string
 		seenSym := map[string]bool{}
+		hasProdFiles := false
 		for _, f := range files {
+			if !isTestOrQAFile(f.Path) {
+				hasProdFiles = true
+				break
+			}
+		}
+		for _, f := range files {
+			isTest := isTestOrQAFile(f.Path)
 			if isEntrypoint(f.Path) && len(entrypoints) < 8 {
 				entrypoints = append(entrypoints, f.Path)
 			}
-			if len(keyFiles) < 6 {
+			if len(keyFiles) < 6 && (!hasProdFiles || !isTest) {
 				keyFiles = append(keyFiles, f.Path)
 			}
 			roleSet[dirRole(sm.RoleMap, f.Path)] = true
+			if hasProdFiles && isTest {
+				continue
+			}
 			for _, s := range symsByFile[f.ID] {
 				if s.Kind == "function" || s.Kind == "method" || s.Kind == "class" || s.Kind == "struct" || s.Kind == "interface" {
 					if !seenSym[s.QualifiedName] && len(topSyms) < 8 {
@@ -152,15 +171,16 @@ func buildAndWriteKnowledge(
 		}
 
 		modules = append(modules, ModuleKnowledge{
-			Name:       m,
-			Slug:       safeSlug(m),
-			FileCount:  len(files),
-			KeyFiles:   keyFiles,
-			Roles:      sortedBoolKeys(roleSet),
-			TopSymbols: topSyms,
-			DependsOn:  topMapKeys(modDeps[m], 6),
-			UsedBy:     topMapKeys(usedBy[m], 6),
-			Docs:       docs,
+			Name:        m,
+			Slug:        safeSlug(m),
+			Description: extractModuleDescription(repoRoot, m),
+			FileCount:   len(files),
+			KeyFiles:    keyFiles,
+			Roles:       sortedBoolKeys(roleSet),
+			TopSymbols:  topSyms,
+			DependsOn:   topMapKeys(modDeps[m], 6),
+			UsedBy:      topMapKeys(usedBy[m], 6),
+			Docs:        docs,
 		})
 	}
 
@@ -192,6 +212,42 @@ func buildAndWriteKnowledge(
 	return writeIfChanged(filepath.Join(repoRoot, ".cos", "wiki", "knowledge.json"), string(data)+"\n")
 }
 
+func isTestOrQAFile(relPath string) bool {
+	l := strings.ToLower(filepath.ToSlash(relPath))
+	if strings.Contains(l, "/__qa__/") || strings.Contains(l, "/__tests__/") ||
+		strings.Contains(l, "/test/") || strings.Contains(l, "/tests/") ||
+		strings.HasPrefix(l, "test/") || strings.HasPrefix(l, "tests/") {
+		return true
+	}
+	base := filepath.Base(l)
+	return strings.HasSuffix(base, ".spec.ts") || strings.HasSuffix(base, ".spec.js") ||
+		strings.HasSuffix(base, ".test.ts") || strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".spec.tsx") || strings.HasSuffix(base, ".test.tsx") ||
+		strings.HasSuffix(base, "_test.go") || strings.HasPrefix(base, "test_") ||
+		strings.HasSuffix(base, "test.java") || strings.HasSuffix(base, "tests.cs")
+}
+
+func knowledgeFileRank(relPath string) int {
+	if isTestOrQAFile(relPath) {
+		return 9
+	}
+	l := strings.ToLower(filepath.ToSlash(relPath))
+	switch {
+	case isEntrypoint(relPath):
+		return 0
+	case strings.Contains(l, "controller") || strings.Contains(l, "route") || strings.Contains(l, "/api/"):
+		return 1
+	case strings.Contains(l, "service") || strings.Contains(l, "use-case") || strings.Contains(l, "usecase"):
+		return 2
+	case strings.Contains(l, ".module.") || strings.Contains(l, "/domain/"):
+		return 3
+	case strings.Contains(l, "dto") || strings.Contains(l, "entity") || strings.Contains(l, "schema"):
+		return 4
+	default:
+		return 5
+	}
+}
+
 func isEntrypoint(relPath string) bool {
 	base := strings.ToLower(filepath.Base(relPath))
 	switch base {
@@ -201,36 +257,81 @@ func isEntrypoint(relPath string) bool {
 	return false
 }
 
+func isBoilerplateLine(t string) bool {
+	l := strings.ToLower(strings.TrimSpace(t))
+	if l == "" {
+		return true
+	}
+	if strings.HasPrefix(l, "#") || strings.HasPrefix(l, "![") || strings.HasPrefix(l, "---") ||
+		strings.HasPrefix(l, "```") || strings.HasPrefix(l, "<") || strings.HasPrefix(l, "|") {
+		return true
+	}
+	for _, skip := range []string{
+		"read this file first", "read this first", "table of contents",
+		"auto-generated", "generated by", "see also", "quick navigation",
+	} {
+		if strings.Contains(l, skip) {
+			return true
+		}
+	}
+	return false
+}
+
+func firstMeaningfulParagraph(data []byte) string {
+	var para []string
+	for _, ln := range strings.Split(string(data), "\n") {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "> "))
+		if t == "" {
+			if len(para) > 0 {
+				break
+			}
+			continue
+		}
+		if isBoilerplateLine(t) || strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
+			if len(para) > 0 {
+				break
+			}
+			continue
+		}
+		para = append(para, t)
+		if len(strings.Join(para, " ")) > 240 {
+			break
+		}
+	}
+	if len(para) == 0 {
+		return ""
+	}
+	s := strings.Join(para, " ")
+	if len(s) > 280 {
+		s = s[:277] + "…"
+	}
+	return s
+}
+
+func extractModuleDescription(repoRoot, modName string) string {
+	base := strings.ToLower(filepath.Base(filepath.FromSlash(modName)))
+	candidates := []string{
+		filepath.Join(repoRoot, "context", "modules", base+".md"),
+		filepath.Join(repoRoot, modName, "README.md"),
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil {
+			if desc := firstMeaningfulParagraph(data); desc != "" {
+				return desc
+			}
+		}
+	}
+	return ""
+}
+
 func extractProjectSummary(repoRoot string) string {
-	// 1. Check README.md / context/README.md first meaningful paragraph.
+	// 1. Check README.md / context/README.md first meaningful non-boilerplate paragraph.
 	for _, rel := range []string{"README.md", filepath.Join("context", "README.md")} {
 		data, err := os.ReadFile(filepath.Join(repoRoot, rel))
 		if err != nil {
 			continue
 		}
-		var para []string
-		for _, ln := range strings.Split(string(data), "\n") {
-			t := strings.TrimSpace(ln)
-			if t == "" {
-				if len(para) > 0 {
-					break
-				}
-				continue
-			}
-			if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "![") || strings.HasPrefix(t, "---") ||
-				strings.HasPrefix(t, "```") || strings.HasPrefix(t, "<") {
-				continue
-			}
-			para = append(para, strings.TrimPrefix(t, "> "))
-			if len(strings.Join(para, " ")) > 240 {
-				break
-			}
-		}
-		if len(para) > 0 {
-			s := strings.Join(para, " ")
-			if len(s) > 280 {
-				s = s[:277] + "…"
-			}
+		if s := firstMeaningfulParagraph(data); s != "" {
 			return s
 		}
 	}
@@ -361,7 +462,41 @@ func SaveQANote(ctx context.Context, db *store.DB, repoRoot, question, answer, t
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	})
+	// Hard cap so .cos/memory/qa/ never grows unbounded (max 100 notes x <= 1.2KB ~ 120KB).
+	pruneOldQANotes(qaDir, MaxQANotes)
 	return err
+}
+
+// MaxQANotes bounds saved Q&A memory so total repo size stays tiny forever.
+const MaxQANotes = 100
+
+func pruneOldQANotes(qaDir string, max int) {
+	entries, err := os.ReadDir(qaDir)
+	if err != nil || len(entries) <= max {
+		return
+	}
+	type item struct {
+		path string
+		mod  time.Time
+	}
+	var items []item
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, item{path: filepath.Join(qaDir, e.Name()), mod: info.ModTime()})
+	}
+	if len(items) <= max {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+	for i := 0; i < len(items)-max; i++ {
+		_ = os.Remove(items[i].path)
+	}
 }
 
 // FindQANote matches a local question against saved .cos/memory/qa/ notes using

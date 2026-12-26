@@ -19,6 +19,7 @@ import (
 	"github.com/pratapP3453S/contextos/internal/memory"
 	"github.com/pratapP3453S/contextos/internal/orchestrator"
 	"github.com/pratapP3453S/contextos/internal/parser"
+	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/ui"
 	"github.com/pratapP3453S/contextos/internal/verify"
 	"github.com/pratapP3453S/contextos/internal/wiki"
@@ -283,7 +284,40 @@ func runShell(repo string) error {
 			if err != nil {
 				return ui.AskResponse{}, err
 			}
+			// Persist local-mode turns into SQLite so /history, /threads, and cos graph work immediately!
+			convID := meta.ConversationID
+			if convID == "main" || strings.HasPrefix(convID, "new-") || strings.HasPrefix(convID, "sub-") {
+				convID = ""
+			}
+			if db, dbErr := openDB(repo); dbErr == nil {
+				if br, bErr := currentBranchOrCreate(ctx, db); bErr == nil {
+					if convID == "" {
+						title := query
+						if len(title) > 60 {
+							title = title[:60]
+						}
+						if id, cerr := db.CreateConversation(ctx, store.Conversation{
+							Title: title, BranchID: br.ID, Provider: "local", Model: "local",
+						}); cerr == nil {
+							convID = id
+						}
+					}
+					if convID != "" {
+						_, _ = db.SaveTurnWithIDs(ctx, store.SaveTurnInput{
+							ConversationID:   convID,
+							UserContent:      query,
+							AssistantContent: answer,
+							AssistantModel:   "local",
+							AssistantStatus:  "done",
+							ReasoningSummary: rawDetails,
+							LatencyMs:        elapsed,
+						})
+					}
+				}
+				db.Close()
+			}
 			return ui.AskResponse{
+				ConversationID:   convID,
 				Answer:           answer,
 				ContextPill:      pill,
 				ReasoningSummary: rawDetails,
@@ -540,8 +574,14 @@ func runShell(repo string) error {
 				if target == "" {
 					return "", fmt.Errorf("usage: /context <query>")
 				}
-				brief, _, err := runLocalBrief(ctx, repo, target, cfg.TokenBudget)
-				return brief, err
+				brief, pill, err := runCompactContextPreview(ctx, repo, target, cfg.TokenBudget)
+				if err != nil {
+					return "", err
+				}
+				if pill != "" {
+					return pill + "\n" + brief, nil
+				}
+				return brief, nil
 			case "verify":
 				if target == "" {
 					return "", fmt.Errorf("usage: /verify <diff-file>")
@@ -644,6 +684,66 @@ func shellBlast(ctx context.Context, repo, target string) (string, error) {
 		sb.WriteString("\n  (none)")
 	}
 	return sb.String(), nil
+}
+
+func runCompactContextPreview(ctx context.Context, repo, query string, budget int) (string, string, error) {
+	db, err := openDB(repo)
+	if err != nil {
+		return "", "", err
+	}
+	defer db.Close()
+	branch, err := currentBranchOrCreate(ctx, db)
+	if err != nil {
+		return "", "", err
+	}
+	res, err := compiler.BuildContext(ctx, db, repo, branch.ID, query, budget)
+	if err != nil {
+		return "", "", err
+	}
+	pill := fmt.Sprintf("context: %d items · %d tok · %.0f%% saved", len(res.Packed), res.UsedTokens, res.SavedPercent)
+	if len(res.Packed) == 0 {
+		return fmt.Sprintf("No matching context found for **%s**.", query), pill, nil
+	}
+	var fullFiles, sigFiles []string
+	memCount := 0
+	for _, p := range res.Packed {
+		ref := p.Candidate.DisplayRef
+		if p.Candidate.ItemKind == "memory_note" {
+			memCount++
+			continue
+		}
+		if p.IncludeMode == "full" {
+			fullFiles = append(fullFiles, fmt.Sprintf("`%s` (~%d tok)", ref, p.Tokens))
+		} else {
+			sigFiles = append(sigFiles, fmt.Sprintf("`%s` (~%d tok)", ref, p.Tokens))
+		}
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "**Context preview for `%s`**\n\n", query)
+	if len(fullFiles) > 0 {
+		fmt.Fprintf(&sb, "**Full code (%d):**\n", len(fullFiles))
+		for _, f := range limitStrings(fullFiles, 5) {
+			sb.WriteString("- " + f + "\n")
+		}
+		if len(fullFiles) > 5 {
+			fmt.Fprintf(&sb, "- _... +%d more_\n", len(fullFiles)-5)
+		}
+	}
+	if len(sigFiles) > 0 {
+		fmt.Fprintf(&sb, "\n**Signatures only (%d):**\n", len(sigFiles))
+		for _, f := range limitStrings(sigFiles, 4) {
+			sb.WriteString("- " + f + "\n")
+		}
+		if len(sigFiles) > 4 {
+			fmt.Fprintf(&sb, "- _... +%d more_\n", len(sigFiles)-4)
+		}
+	}
+	if memCount > 0 {
+		fmt.Fprintf(&sb, "\n**Notes / ADRs:** %d linked\n", memCount)
+	}
+	sb.WriteString("\n" + ui.RenderTokenBar(res.UsedTokens, budget, 60))
+	sb.WriteString("\n\n_This is what `cos` packs automatically for an AI (0 tokens spent to preview)._")
+	return sb.String(), pill, nil
 }
 
 func runLocalBrief(ctx context.Context, repo, query string, budget int) (string, string, error) {

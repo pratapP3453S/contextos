@@ -222,8 +222,8 @@ func RenderWelcomeScreen(width, height int, info BannerInfo, modeText, updateTag
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
 }
 
-// RenderUserCard wraps every user message in a soft dark card with a crisp
-// left emerald accent bar so each turn is unmistakably separated.
+// RenderUserCard wraps every user message in a broad, elevated dark card with a
+// thick left emerald accent bar so each turn stands out clearly in the chat.
 func RenderUserCard(query string, width int, theme string) string {
 	w := width - 2
 	if w < 24 {
@@ -234,12 +234,16 @@ func RenderUserCard(query string, width int, theme string) string {
 	if !useColor {
 		return "\n▌ " + query + "\n"
 	}
+	cardBG := pal.Surface
+	if theme != "light" {
+		cardBG = "#16201b"
+	}
 	box := lipgloss.NewStyle().
 		Width(w).
-		Padding(0, 1).
+		Padding(1, 2).
 		Border(lipgloss.ThickBorder(), false, false, false, true).
 		BorderForeground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.Surface)).
+		Background(lipgloss.Color(cardBG)).
 		Foreground(lipgloss.Color(pal.Text))
 	return "\n" + box.Render(query) + "\n"
 }
@@ -342,7 +346,14 @@ func RenderContextSidebar(width, height int, chatTitle string, usedTok, budget i
 	lines = append(lines, styleFor(pal.Muted, useColor).Render(fmt.Sprintf("%d%% used · %.0f%% saved", pct, savedPct)))
 	bar := RenderTokenBar(usedTok, budget, inner)
 	if parts := strings.SplitN(bar, " ", 2); len(parts) > 0 {
-		lines = append(lines, styleFor(pal.Primary, useColor).Render(parts[0]))
+		if useColor {
+			filled := strings.Count(parts[0], "█")
+			empty := strings.Count(parts[0], "░")
+			lines = append(lines, styleFor(pal.Primary, true).Render(strings.Repeat("█", filled))+
+				styleFor(pal.Border, true).Render(strings.Repeat("░", empty)))
+		} else {
+			lines = append(lines, parts[0])
+		}
 	}
 
 	lines = append(lines, "")
