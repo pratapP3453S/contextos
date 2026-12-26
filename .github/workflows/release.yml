@@ -11,6 +11,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -64,12 +65,24 @@ jobs:
 
   release:
     needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify at least one build artifact exists
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No build artifacts succeeded; skipping release." >&2
+            exit 1
+          fi
+          echo "Publishing ${#files[@]} archive(s): ${files[*]}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
