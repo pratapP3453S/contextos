@@ -1,0 +1,13 @@
+# Binaries & build output
+/cos.exe
+/cos
+/dist/
+
+# IDE & local tooling
+.idea/
+.freebuff/
+*.log
+
+# Local ContextOS index/cache (keep .cos/config.toml and .cos/memory/)
+.cos/index.db*
+.cos/cache/

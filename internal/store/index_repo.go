@@ -1,0 +1,300 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+)
+
+// ParsedFileRecord is a parsed file ready to be stored.
+type ParsedFileRecord struct {
+	Path        string
+	Language    string
+	ContentHash string
+	SizeBytes   int64
+	TokenCount  int
+	IndexedAt   int64
+	Symbols     []ParsedSymbolRecord
+	Edges       []ParsedEdgeRecord
+}
+
+// ParsedSymbolRecord describes one extracted symbol.
+type ParsedSymbolRecord struct {
+	LocalIdx       int
+	ParentLocalIdx int // -1 for none
+	Name           string
+	QualifiedName  string
+	Kind           string
+	Signature      string
+	Docstring      string
+	StartLine      int
+	EndLine        int
+	SigTokens      int
+	BodyTokens     int
+	BodyHash       string
+}
+
+// ParsedEdgeRecord describes an unresolved edge from a file.
+type ParsedEdgeRecord struct {
+	SrcSymbolLocalIdx int // -1 for none
+	EdgeKind          string
+	DstRawName        string
+}
+
+// FileHashRow is a lightweight file row used to skip unchanged files.
+type FileHashRow struct {
+	ID          int64
+	Path        string
+	Language    string
+	ContentHash string
+	SizeBytes   int64
+}
+
+// SymbolTrieRow is the data loaded into the Radix Trie.
+type SymbolTrieRow struct {
+	ID            int64
+	FileID        int64
+	Name          string
+	QualifiedName string
+	Kind          string
+	Signature     string
+	Docstring     string
+	FilePath      string
+	StartLine     int
+	EndLine       int
+}
+
+// SymbolSearchHit is a symbol with its FTS rank.
+type SymbolSearchHit struct {
+	SymbolTrieRow
+	Score float64
+}
+
+// ListFileHashes returns existing file rows for a branch keyed by path.
+func (d *DB) ListFileHashes(ctx context.Context, branchID string) (map[string]FileHashRow, error) {
+	rows, err := d.SQL.QueryContext(ctx,
+		`SELECT id, path, language, content_hash, size_bytes FROM files WHERE branch_id = ?`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]FileHashRow{}
+	for rows.Next() {
+		var r FileHashRow
+		if err := rows.Scan(&r.ID, &r.Path, &r.Language, &r.ContentHash, &r.SizeBytes); err != nil {
+			return nil, err
+		}
+		out[r.Path] = r
+	}
+	return out, rows.Err()
+}
+
+// ReplaceParsedFile upserts a file and replaces its symbols, FTS rows and edges.
+// Returns the file id.
+func (d *DB) ReplaceParsedFile(ctx context.Context, branchID string, pf ParsedFileRecord) (int64, error) {
+	var fileID int64
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM files WHERE branch_id = ? AND path = ?`, branchID, pf.Path).Scan(&fileID); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			res, err := tx.ExecContext(ctx,
+				`INSERT INTO files(branch_id, path, language, content_hash, size_bytes, token_count, indexed_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?)`,
+				branchID, pf.Path, pf.Language, pf.ContentHash, pf.SizeBytes, pf.TokenCount, pf.IndexedAt)
+			if err != nil {
+				return err
+			}
+			fileID, err = res.LastInsertId()
+			if err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE files SET language = ?, content_hash = ?, size_bytes = ?, token_count = ?, indexed_at = ? WHERE id = ?`,
+				pf.Language, pf.ContentHash, pf.SizeBytes, pf.TokenCount, pf.IndexedAt, fileID); err != nil {
+				return err
+			}
+		}
+
+		// Remove old FTS rows then old symbols/edges.
+		if err := deleteSymbolsFTSForFile(ctx, tx, fileID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM symbols WHERE file_id = ?`, fileID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE src_file_id = ?`, fileID); err != nil {
+			return err
+		}
+
+		localToDB := make([]int64, len(pf.Symbols))
+		for i, s := range pf.Symbols {
+			var parentID *int64
+			if s.ParentLocalIdx >= 0 && s.ParentLocalIdx < len(localToDB) && localToDB[s.ParentLocalIdx] != 0 {
+				p := localToDB[s.ParentLocalIdx]
+				parentID = &p
+			}
+			res, err := tx.ExecContext(ctx,
+				`INSERT INTO symbols(file_id, parent_id, name, qualified_name, kind, signature, docstring, start_line, end_line, sig_tokens, body_tokens, body_hash)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				fileID, parentID, s.Name, s.QualifiedName, s.Kind, s.Signature, s.Docstring,
+				s.StartLine, s.EndLine, s.SigTokens, s.BodyTokens, s.BodyHash)
+			if err != nil {
+				return err
+			}
+			symID, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			localToDB[i] = symID
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO symbols_fts(symbol_id, qualified_name, signature, docstring) VALUES(?, ?, ?, ?)`,
+				symID, s.QualifiedName, s.Signature, s.Docstring); err != nil {
+				return err
+			}
+		}
+
+		for _, e := range pf.Edges {
+			var srcSym *int64
+			if e.SrcSymbolLocalIdx >= 0 && e.SrcSymbolLocalIdx < len(localToDB) && localToDB[e.SrcSymbolLocalIdx] != 0 {
+				s := localToDB[e.SrcSymbolLocalIdx]
+				srcSym = &s
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO edges(branch_id, src_file_id, src_symbol_id, edge_kind, dst_raw_name) VALUES(?, ?, ?, ?, ?)`,
+				branchID, fileID, srcSym, e.EdgeKind, e.DstRawName); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return fileID, err
+}
+
+func deleteSymbolsFTSForFile(ctx context.Context, tx *sql.Tx, fileID int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM symbols WHERE file_id = ?`, fileID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM symbols_fts WHERE symbol_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteMissingFiles removes files whose path is not in keepPaths. Returns count deleted.
+func (d *DB) DeleteMissingFiles(ctx context.Context, branchID string, keepPaths map[string]bool) (int, error) {
+	deleted := 0
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, path FROM files WHERE branch_id = ?`, branchID)
+		if err != nil {
+			return err
+		}
+		type row struct {
+			id   int64
+			path string
+		}
+		var victims []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.path); err != nil {
+				rows.Close()
+				return err
+			}
+			if !keepPaths[r.path] {
+				victims = append(victims, r)
+			}
+		}
+		rows.Close()
+		for _, v := range victims {
+			if err := deleteSymbolsFTSForFile(ctx, tx, v.id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE id = ?`, v.id); err != nil {
+				return err
+			}
+			deleted++
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+// LoadSymbolsForTrie loads all symbols for a branch with their file paths.
+func (d *DB) LoadSymbolsForTrie(ctx context.Context, branchID string) ([]SymbolTrieRow, error) {
+	rows, err := d.SQL.QueryContext(ctx,
+		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
+		 FROM symbols s JOIN files f ON f.id = s.file_id
+		 WHERE f.branch_id = ? ORDER BY s.id`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SymbolTrieRow
+	for rows.Next() {
+		var r SymbolTrieRow
+		if err := rows.Scan(&r.ID, &r.FileID, &r.Name, &r.QualifiedName, &r.Kind, &r.Signature, &r.Docstring, &r.FilePath, &r.StartLine, &r.EndLine); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// sanitizeFTSTokens turns arbitrary query text into a safe FTS5 MATCH query.
+func sanitizeFTSTokens(query string) string {
+	fields := strings.FieldsFunc(query, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+	})
+	var parts []string
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		parts = append(parts, `"`+f+`"*`)
+	}
+	return strings.Join(parts, " OR ")
+}
+
+// SearchSymbolsFTS searches symbols_fts ordered by bm25.
+func (d *DB) SearchSymbolsFTS(ctx context.Context, query string, limit int) ([]SymbolSearchHit, error) {
+	match := sanitizeFTSTokens(query)
+	if match == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := d.SQL.QueryContext(ctx,
+		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line, bm25(symbols_fts) AS score
+		 FROM symbols_fts JOIN symbols s ON s.id = CAST(symbols_fts.symbol_id AS INTEGER)
+		 JOIN files f ON f.id = s.file_id
+		 WHERE symbols_fts MATCH ? ORDER BY score LIMIT ?`, match, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SymbolSearchHit
+	for rows.Next() {
+		var h SymbolSearchHit
+		if err := rows.Scan(&h.ID, &h.FileID, &h.Name, &h.QualifiedName, &h.Kind, &h.Signature, &h.Docstring, &h.FilePath, &h.StartLine, &h.EndLine, &h.Score); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}

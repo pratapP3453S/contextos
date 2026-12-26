@@ -1,99 +1,85 @@
-# ContextOS (`.cos`): Architecture & Requirements Specification
+# ContextOS (`.cos`): Requirements & Architecture Spec (Rust)
 
-**Document Version:** 1.0.0  
+**Version:** 1.0.0  
 **Date:** November 2026  
-**Status:** Architecture Proposal & Blueprint  
+**Status:** Original Rust Reference Blueprint  
 **Authors:** Pratap & Antigravity  
 
+> **Looking for the Go version?** Start with the simpler, updated [CONTEXTOS_GO_GUIDE.md](CONTEXTOS_GO_GUIDE.md). This file is kept as the original **Rust** reference spec.
+
 ---
 
-## 1. Executive Summary & Vision
+## 1. Summary & Vision
 
-Modern software development has entered an era where code is increasingly drafted by AI and reviewed by humans. However, AI coding assistants face severe structural bottlenecks:
+AI coding tools help write code faster, but they face four common problems:
 
-1. **Token Bloat & Astronomical Costs:** LLMs are fed bloated context dumps (entire directories, multi-thousand-line files, irrelevant modules) just to solve a 5-line bug.
-2. **Context Drift & Hallucinations:** When context is unconstrained or poorly segmented, models invent APIs, break cross-file contracts, and hallucinate existing architecture.
-3. **Loss of Tribal Knowledge ("The Why"):** Tools like `git blame` record *who* changed a line and *when*, but never capture *why* (the architectural intent, user requirements, and constraints).
-4. **Stale Multi-Branch Context:** Standard vector embeddings fall apart when branching, merging, or rebasing code.
+1. **Too many tokens (High cost):** Full folders or huge files are sent to the AI just to fix a 5-line bug.
+2. **Context drift & wrong guesses:** With noisy or huge prompts, models invent APIs or break links across files.
+3. **Missing "The Why":** `git blame` shows *who* changed a line and *when*, not *why* it was changed.
+4. **Stale branch context:** Standard vector indexes go out of date when you switch, merge, or rebase Git branches.
 
 ### The Solution: `ContextOS` (`.cos`)
-`ContextOS` is a **terminal-first, Git-native context management system** stored locally inside a `.cos/` directory in any repository. It acts as an intelligent, deterministic proxy between the developer and any LLM provider:
+`ContextOS` is a **terminal-first, Git-native context tool** stored inside `.cos/` in your repo. It sits between you and any AI provider:
 
-```
-[ Developer / Terminal ]
-          │
-          ▼
-    [ cos CLI ] ──────────► [ Reads .cos Engine & Local Git State ]
-                                  │
-                                  ├─► Deterministic AST & Dependency Traversal
-                                  ├─► Token-Budget Knapsack Optimization
-                                  └─► Minimal "Context-Proofed" Prompt Built
-                                  │
-                                  ▼
-                        [ LLM Provider API ]
-                   (Gemini / Claude / OpenAI)
-                                  │
-                                  ▼
-                       [ Raw AI Code Proposal ]
-                                  │
-                                  ▼
-                       [ .cos Verification Engine ]
-                        (AST check, broken links,
-                         type boundary & lint check)
-                                  │
-                                  ▼
-[ Accurate, Zero-Regression Output Applied to Developer Workspace ]
+```mermaid
+flowchart TD
+    Dev["Developer / Terminal"] --> CLI["cos CLI"]
+    CLI --> Local["Local .cos Engine + Git"]
+    Local --> Build["Syntax Tree + Graph + Token Budget"]
+    Build --> Prompt["Small, Focused Prompt"]
+    Prompt --> LLM["AI Provider (Gemini / Claude / OpenAI)"]
+    LLM --> Patch["AI Code Patch"]
+    Patch --> Verify[".cos Patch Checker (Syntax, Imports, Optional Type Check)"]
+    Verify --> Out["Review Diff & Apply (y/n)"]
 ```
 
 ---
 
-## 2. Core Paradigms & Architectural Principles
+## 2. Core Principles
 
 ### 2.1 The "Karpathy LLM Wiki" Pattern
-Rather than treating LLM context as an opaque vector database dump, `.cos` treats repository knowledge as an **interlinked, modular Markdown & Symbol Wiki**:
-- **Entry Point / Bootstrap:** A lightweight router (akin to `AGENTS.md` and `context/README.md`).
-- **Hierarchical Routing:** Agents navigate top-down from high-level domains down to individual module specifications and symbol definitions.
-- **Selective Loading:** Only documents and AST nodes strictly relevant to the task's scope are pulled into the context window.
+Instead of dumping code into a black-box vector database, `.cos` treats repo knowledge as a **linked Markdown & symbol wiki**:
+- **Entry point:** A small router file (like `AGENTS.md` or `sitemap.json`).
+- **Top-down lookup:** Go from high-level modules down to specific files and symbols.
+- **Load only what is needed:** Pull only docs and functions tied to the task.
 
-### 2.2 Why Hierarchical Structural RAG > Blind Vector RAG
-Traditional vector RAG (chunking text into 500-token blocks + cosine similarity) fails on codebases because:
-- It severs parent-child syntax relationships (classes, scopes, function bodies).
-- It cannot understand call graphs (File A calls function in File B).
-- It produces false-positive matches based on generic naming (`utils`, `index`, `handlers`).
+### 2.2 Why Structure/Graph Search Beats Blind Vector Search
+Cutting code into 500-token chunks for vector search breaks on real projects because:
+- It cuts functions and classes in half.
+- It misses call links (File A calls a function in File B).
+- Generic names (`utils`, `index`, `handler`) cause noisy matches.
 
-**`.cos` uses Structural / Graph-Based Retrieval:**
-1. Traverses the AST dependency tree.
-2. Follows explicit architectural links in documentation.
-3. Injects whole, syntactically complete symbol definitions or scoped blocks.
+**`.cos` uses graph-based lookup:**
+1. Walks the import and call graph.
+2. Follows explicit links in docs.
+3. Sends complete symbols (or clean signatures) to the AI.
 
-### 2.3 The "Deterministic-First" Hybrid Update Engine
-To prevent `.cos` from consuming the very tokens it aims to save:
-- **90% Deterministic (Zero Cost, Zero Tokens):** AST parsing (Tree-sitter), Git diff extraction, import resolution, call-graph edge updates, and file hashing occur instantly on the local CPU via Rust.
-- **10% Sparse Semantic AI Updates (High ROI):** LLMs are invoked *only* to summarize high-level intent when meaningful PRs or architectural commits are merged, recording the *rationale* into the `.cos` database.
+### 2.3 The 90/10 Hybrid Rule (Local First)
+So `.cos` does not waste the very tokens it tries to save:
+- **~90% Local (0 AI tokens):** Parsing (Tree-sitter), Git diffs, import links, graph updates, and file hashing run locally on CPU.
+- **~10% AI (Only when needed):** AI is called only for tasks needing reasoning, like code changes or summarizing *why* a big commit happened.
 
-### 2.4 The AI Project Manager & Institutional Memory
-`.cos` records not just code changes, but the semantic layer above Git:
-- **Intent Tracking:** What business goal, ticket, or bug did this commit solve?
-- **Author Ownership & Blast Radius:** Who works on what module? What other services are affected if module $X$ is modified?
-- **Deterministic Historical Answers:** Developers can ask *"Why did we deprecate the Redis cache in v2.1?"* and receive a hallucination-free answer grounded in `.cos` intent records.
+### 2.4 Institutional Memory ("The Why")
+`.cos` adds a simple human-intent layer on top of Git:
+- **Intent notes:** Which bug, ticket, or business goal did this commit solve?
+- **Ownership & impact:** Who owns this module, and what breaks if it changes?
+- **Grounded answers:** Ask *"Why did we remove Redis cache in v2.1?"* and get answers backed by `.cos/memory/` notes (fewer wrong guesses).
 
 ---
 
-## 3. Detailed System Architecture
+## 3. `.cos/` Directory Layout
 
-### 3.1 The `.cos/` Directory Structure
-
-```
+```text
 my-project/
 ├── .git/
 ├── .cos/
-│   ├── config.toml           # Configuration (token budget, model provider, ignored paths)
-│   ├── index.db              # SQLite database (nodes, edges, symbols, git refs, FTS5)
-│   ├── memory/               # Versioned intent & decision records (Markdown)
+│   ├── config.toml           # Token limit, AI provider, ignored paths
+│   ├── index.db              # SQLite DB (nodes, edges, symbols, git refs, FTS5)
+│   ├── memory/               # Versioned "why" notes (Markdown)
 │   │   ├── decisions/        # Architecture Decision Records (ADRs)
-│   │   └── commits/          # Semantic commit intent notes indexed by SHA
-│   ├── cache/                # Cached AST trees and symbol hashes
-│   └── sitemap.json          # High-level hierarchical map of the repository
+│   │   └── commits/          # Commit intent notes named by SHA (SHA.md)
+│   ├── cache/                # File hashes and cached syntax info
+│   └── sitemap.json          # High-level folder/module map
 ├── src/
 └── ...
 ```
@@ -102,65 +88,59 @@ my-project/
 
 ## 4. Data Structures & Algorithms (DSA) Blueprint
 
-The entire engine relies on proven, high-performance Data Structures and Algorithms:
-
-| DSA Concept | Implementation | Where & Why in `.cos` |
+| DSA Concept | Rust Option | Where & Why in `.cos` |
 | :--- | :--- | :--- |
-| **N-ary Trees (ASTs)** | Tree-sitter AST nodes | Parsing source code to extract functions, classes, imports, signatures, and scopes. |
-| **DAG (Directed Acyclic Graph)** | `petgraph::Directed` | Modeling module dependencies, function call graphs, and Git commit histories. |
-| **Breadth-First Search (BFS)** | Graph traversal | Finding the blast radius / all direct and indirect callers when a file or function is modified. |
-| **Topological Sort** | `petgraph::algo::toposort` | Ordering extracted context logically (interfaces/types first, implementations second) before LLM prompt assembly. |
-| **Trie (Prefix Tree)** | Radix Tree / Compact Trie | Sub-millisecond lookup for symbol namespaces (`auth.service.validateToken`) and file paths. |
-| **Inverted Index & BM25** | SQLite FTS5 | Instant full-text search across documentation, comments, and commit intent notes without vector embeddings. |
-| **Knapsack Problem (Greedy)** | Priority-based knapsack | Fitting the most critical context nodes into a strict token budget limit (e.g. 8,000 tokens). |
-| **Bloom Filters / Fast Hashing** | xxHash / Murmur3 | Instant check on file modification: skip re-parsing files whose hashes match the cache. |
+| **Syntax Tree (CST/AST)** | `tree-sitter` nodes | Pull functions, classes, imports, and signatures cleanly. *(Tree-sitter builds a CST, often called AST.)* |
+| **Directed Graph** | `petgraph::DiGraph` | Track imports, calls, and commit history. *(Code graphs can have cycles, so not always a strict DAG.)* |
+| **Breadth-First Search (BFS)** | Graph traversal | Find all direct and indirect callers (**blast radius**) of a changed file/function. |
+| **Topological Sort** | `petgraph::algo::toposort` | Put types/interfaces before implementations. *(Handle cycles safely by grouping/fallback order.)* |
+| **Radix Trie (Prefix Tree)** | Compact / radix tree | Fast lookup for symbol names (`auth.service.validateToken`) and paths. |
+| **Inverted Index & BM25** | SQLite FTS5 | Fast keyword search across docs, comments, and commit notes without vectors. |
+| **Greedy Knapsack** | Priority packing | Fit the most useful code inside a strict token limit (e.g., 8,000 tokens). |
+| **Fast Hashing** | `xxHash` (optional Bloom filter) | Skip re-parsing files whose hash has not changed. |
 
 ---
 
 ## 5. Technology Stack (Rust-Native)
 
-Rust is selected as the implementation language for sub-millisecond startup, memory safety, cross-platform portability, and zero-runtime single binary distribution.
+Rust gives a fast single binary, low memory use, and easy cross-platform builds.
 
-| Category | Crate / Technology | Purpose & Responsibility |
+| Category | Crate | Purpose |
 | :--- | :--- | :--- |
-| **CLI Framework** | `clap` (derive feature) | Subcommands, argument parsing, flags (`cos init`, `cos ask`, `cos blast-radius`). |
-| **Code Parsing (ASTs)** | `tree-sitter` + grammars | High-speed multi-language incremental AST generation (TypeScript, Python, Rust, Go, etc.). |
-| **Graph Engine** | `petgraph` | In-memory dependency graph building, cycle detection, path traversal, and topological sorting. |
-| **Git Engine** | `git2` (libgit2) or `gix` | Programmatic Git commit tracking, tree diffing, branch head resolution, and blame queries. |
-| **Embedded Storage** | `rusqlite` (with FTS5) | Embedded database inside `.cos/index.db` to store symbol indexes, graph edges, and commit metadata. |
-| **File Watcher** | `notify` | Real-time file system events to trigger instant background incremental re-indexing. |
-| **Token Budgeting** | `tiktoken-rs` | Local token estimation (BPE) to ensure prompts strictly conform to context windows. |
-| **Diff & Verification** | `similar` | High-speed text and AST diffing to inspect and verify AI-generated patches before application. |
-| **Async & Networking** | `tokio` + `reqwest` | Asynchronous runtime and HTTP client for streaming requests to AI providers. |
+| **CLI** | `clap` (derive) | Commands like `cos init`, `cos ask`, `cos blast-radius`. |
+| **Parsing** | `tree-sitter` + grammars | Fast multi-language parsing (TS, Python, Rust, Go, etc.). |
+| **Graph** | `petgraph` | Dependency graphs, cycle checks, BFS, topological sort. |
+| **Git** | `git2` or `gix` | Read commits, diffs, active branch, and blame. |
+| **Storage** | `rusqlite` (with FTS5) | Embedded `.cos/index.db` for symbols, edges, and text search. |
+| **File Watcher** | `notify` | Watches file changes to trigger quick re-indexing. |
+| **Token Counter** | `tiktoken-rs` | Exact token count for OpenAI; close estimate for Gemini/Claude. |
+| **Diffing** | `similar` | Fast text diffs to review AI patches before applying. |
+| **Async / HTTP** | `tokio` + `reqwest` | Streaming requests to AI providers. |
 
 ---
 
-## 6. Functional Capabilities & CLI Interface
-
-### Core Commands
+## 6. CLI Commands
 
 ```bash
-# 1. Initialize ContextOS in a repository
+# 1. Initialize .cos in a repo
 cos init
 
-# 2. Ask a question or request a change with context-proofed pruning
+# 2. Ask for a change with trimmed context
 cos ask "Add rate limiting to the invoice generation endpoint"
-# -> Gathers affected routes, service dependencies, config files
-# -> Enforces token budget (e.g. 5,200 tokens used instead of 80,000)
-# -> Verifies response before showing diff
+# -> Finds related routes, services, and config files
+# -> Keeps prompt inside token budget
+# -> Checks response and shows diff before applying
 
-# 3. Commit with semantic intent capture
-cos commit -m "refactor(auth): switch to JWT tokens" --intent "Improves mobile app login latency"
+# 3. Commit with a short reason ("why")
+cos commit -m "refactor(auth): switch to JWT tokens" --intent "Faster mobile login"
 
-# 4. Blast-radius and dependency impact analysis
+# 4. Check what else is affected by changing a file
 cos blast-radius src/invoices/invoice.service.ts
-# -> Outputs all upstream callers, endpoints, and test suites affected
 
-# 5. Institutional memory query
+# 5. Ask why a file or symbol exists / was changed
 cos why src/auth/jwt.strategy.ts
-# -> Returns author, commit SHAs, original intent, and architectural rationale
 
-# 6. Verify and validate AI patches
+# 6. Check an AI patch before applying it
 cos verify --patch proposed_change.diff
 ```
 
@@ -170,44 +150,43 @@ cos verify --patch proposed_change.diff
 
 ```mermaid
 flowchart LR
-    Phase1["Phase 1: Core Engine & AST"] --> Phase2["Phase 2: Git Native & Graph"]
-    Phase2 --> Phase3["Phase 3: Context Compiler"]
-    Phase3 --> Phase4["Phase 4: Institutional Memory"]
-    Phase4 --> Phase5["Phase 5: Output Verification"]
+    Phase1["Phase 1: Core & Parser"] --> Phase2["Phase 2: Git & Graph"]
+    Phase2 --> Phase3["Phase 3: Context Builder"]
+    Phase3 --> Phase4["Phase 4: Memory & Why"]
+    Phase4 --> Phase5["Phase 5: Patch Checker"]
 ```
 
-### Phase 1: Core Engine & AST Parsing
-- Implement `cos init` and directory scaffolding (`.cos/`).
-- Integrate `tree-sitter` for major languages (TS/JS, Python, Rust, Go).
-- Extract symbols (functions, classes, interfaces, imports) into local SQLite storage.
+### Phase 1: Core Engine & Parsing
+- Build `cos init` and `.cos/` folder layout.
+- Add `tree-sitter` for major languages (TS/JS, Python, Rust, Go).
+- Save symbols (functions, classes, interfaces, imports) into SQLite.
 
-### Phase 2: Git Native Integration & Knowledge Graph
-- Integrate `git2` / `gix` to read commits, active branch, and modified files.
-- Construct the dependency graph with `petgraph`.
-- Map file-to-file and symbol-to-symbol relationships.
+### Phase 2: Git & Knowledge Graph
+- Add `git2` / `gix` to read commits, active branch, and changed files.
+- Build file and symbol dependency graph with `petgraph` (handle cycles safely).
 
-### Phase 3: Context Compiler & Token Pruning
-- Implement the query intent resolver (combining Trie search + FTS5 full text search).
-- Implement BFS graph traversal from entry points to gather dependencies.
-- Apply the greedy knapsack algorithm with `tiktoken-rs` to generate the minimal context-proofed prompt.
+### Phase 3: Context Builder & Token Limit
+- Match queries using Radix Trie + SQLite FTS5.
+- Expand neighbors using BFS and order with topological sort.
+- Apply greedy knapsack with `tiktoken-rs` to stay inside the token budget.
 
-### Phase 4: Institutional Memory & Intent Logging
-- Add `cos commit` / Git hook wrappers to capture developer rationale.
-- Add `cos why <file|symbol>` to query institutional memory.
-- Track author ownership and module hotspots.
+### Phase 4: Memory & "The Why"
+- Add `cos commit --intent` (and optional Git hook) to save developer rationale.
+- Add `cos why <file|symbol>` to read memory notes and ownership.
 
-### Phase 5: Output Verification & Patch Guardrails
-- Validate AI responses for syntax errors, missing imports, and type signature breakages using Tree-sitter.
-- Provide interactive terminal diff review before applying code to disk.
+### Phase 5: Patch Verification
+- Check AI patches for syntax errors and missing imports using Tree-sitter + Trie.
+- Optionally run real language type checks (`cargo check`, `tsc`, `go vet`).
+- Show an interactive diff in the terminal before saving to disk.
 
 ---
 
-## 8. Summary of Competitive Advantage
+## 8. Quick Comparison
 
-| Feature | Standard AI Assistants (Copilot, Cursor) | ContextOS (`.cos`) |
+| Feature | Standard AI Assistants | ContextOS (`.cos`) |
 | :--- | :--- | :--- |
-| **Context Assembly** | Blind embeddings or full-file dumping | Deterministic AST + Graph BFS traversal |
-| **Token Consumption** | Very high (bloated prompts) | Ultra-minimal (only required AST signatures) |
-| **Branch Awareness** | Often stale across Git branches | Bound directly to Git commit SHAs and refs |
-| **"Why" / Intent Tracking** | None (only code diffs exist) | First-class institutional memory |
-| **Runtime Dependencies** | Heavy IDE extensions / node runtimes | Single, portable native Rust binary |
+| **Context selection** | Blind embeddings or full files | Syntax tree + graph traversal |
+| **Token usage** | Very high | Much lower (only needed symbols/signatures) |
+| **Branch awareness** | Often stale across branches | Tied to active Git branch and commit SHA |
+| **"Why" tracking** | None (only code diffs) | First-class Markdown notes in `.cos/memory/` |
+| **Runtime** | Heavy IDE plugins / runtimes | Single portable native binary |

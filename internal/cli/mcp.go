@@ -1,0 +1,123 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/pratapP3453S/contextos/internal/mcpserver"
+	"github.com/spf13/cobra"
+)
+
+func newMcpCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "mcp",
+		Short: "Run the ContextOS MCP server over stdio",
+		Long:  "Run the ContextOS Model Context Protocol server over stdio. Stdout carries JSON-RPC only; logs go to stderr.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repo, err := resolveRepo()
+			if err != nil {
+				return err
+			}
+			return mcpserver.RunStdio(cmd.Context(), repo)
+		},
+	}
+	cmd.AddCommand(newMcpConfigCmd(), newMcpInstallCmd())
+	return cmd
+}
+
+func newMcpConfigCmd() *cobra.Command {
+	var target string
+	cmd := &cobra.Command{
+		Use:   "config",
+		Short: "Show the MCP client setup for Antigravity, Claude Code and Cursor",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repo, err := resolveRepo()
+			if err != nil {
+				return err
+			}
+			names, err := mcpserver.TargetQuery(target)
+			if err != nil {
+				return err
+			}
+			snippet, err := mcpserver.ConfigSnippet(repo)
+			if err != nil {
+				return err
+			}
+			fmt.Println("ContextOS MCP server (local stdio, no API key needed)")
+			fmt.Println()
+			for _, name := range names {
+				projectPath, err := mcpserver.ResolveTargetPath(name, repo, false)
+				if err != nil {
+					return err
+				}
+				globalPath, err := mcpserver.ResolveTargetPath(name, repo, true)
+				if err != nil {
+					globalPath = "(unknown)"
+				}
+				display := name
+				for _, t := range mcpserver.Targets {
+					if t.Name == name {
+						display = t.DisplayName
+					}
+				}
+				fmt.Printf("%s:\n  project: %s\n  global:  %s\n", display, projectPath, globalPath)
+			}
+			fmt.Println()
+			fmt.Println("Add this block to the config file (or run 'cos mcp install --target all'):")
+			fmt.Print(snippet)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&target, "target", "all", "target host: all|antigravity|claude|cursor")
+	return cmd
+}
+
+func newMcpInstallCmd() *cobra.Command {
+	var target string
+	var global bool
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "Safely merge the cos MCP server into IDE config files",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repo, err := resolveRepo()
+			if err != nil {
+				return err
+			}
+			return runMcpInstall(repo, target, global, os.Stdout)
+		},
+	}
+	cmd.Flags().StringVar(&target, "target", "all", "target host: antigravity|claude|cursor|all")
+	cmd.Flags().BoolVar(&global, "global", false, "write the user-level config instead of the project config")
+	return cmd
+}
+
+// RunMcpInstall is the exported wrapper for tests.
+func RunMcpInstall(ctx context.Context, repo, target string, global bool, out interface{ Write([]byte) (int, error) }) error {
+	return runMcpInstall(repo, target, global, out)
+}
+
+func runMcpInstall(repo, target string, global bool, out interface{ Write([]byte) (int, error) }) error {
+	names, err := mcpserver.TargetQuery(target)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		path, err := mcpserver.InstallConfig(name, repo, global)
+		if err != nil {
+			return err
+		}
+		rel := path
+		if r, rerr := filepath.Rel(repo, path); rerr == nil && !strings.HasPrefix(r, "..") {
+			rel = filepath.ToSlash(r)
+		}
+		fmt.Fprintf(out, "Updated %s (%s)\n", rel, name)
+	}
+	fmt.Fprintln(out, "Restart or reload your IDE / CLI to load the ContextOS MCP server.")
+	return nil
+}

@@ -1,0 +1,87 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/pratapP3453S/contextos/internal/config"
+)
+
+func TestSettingsModalSectionsValidationAndResize(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	cfg := config.Default()
+	sm := NewSettingsModal(cfg, StatusBarInfo{Repo: "demo", Branch: "main", Languages: "go", Files: 5}, nil, "auto")
+	sm.History = []HistorySummary{{ID: "c1", Title: "Add rate limit", Messages: 4, Tokens: 1200}}
+
+	// Render cleanly across compact, normal, and wide widths.
+	for _, w := range []int{60, 90, 130} {
+		out := sm.Render(w, "plain")
+		if !strings.Contains(out, "Settings") || !strings.Contains(out, "General") {
+			t.Fatalf("missing content at width %d:\n%s", w, out)
+		}
+	}
+
+	// Move to Verify & Limits (index 4), edit max_reverify with invalid 9 -> rejected, then valid 3 -> accepted.
+	sm.Section = 4
+	sm.FocusRight = true
+	sm.FieldIdx = 1
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !sm.Editing {
+		t.Fatal("expected editing mode")
+	}
+	sm.EditBuf = "9"
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if sm.ErrMsg == "" || !sm.Editing {
+		t.Fatalf("expected validation error for max_reverify=9, got err=%q editing=%v", sm.ErrMsg, sm.Editing)
+	}
+	sm.EditBuf = "3"
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if sm.Editing || sm.Cfg.MaxReverify != 3 {
+		t.Fatalf("expected max_reverify=3, got %d err=%q", sm.Cfg.MaxReverify, sm.ErrMsg)
+	}
+
+	// Theme switch updates cfg.Theme.
+	sm.Section = 5
+	sm.FieldIdx = 3 // plain
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if sm.Cfg.Theme != "plain" {
+		t.Fatalf("expected plain theme, got %q", sm.Cfg.Theme)
+	}
+
+	// Chat History delete emits action for ConfirmModal.
+	sm.Section = 6
+	sm.HistIdx = 0
+	act := sm.HandleKey(press("x"))
+	if act != "delete_chat:c1" {
+		t.Fatalf("expected delete_chat:c1, got %q", act)
+	}
+}
+
+func TestGraceBarCtrlEAndCancel(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m := NewShellModel(ShellConfig{
+		Banner:      BannerInfo{Repo: "demo", Branch: "main", Languages: "go", Files: 1},
+		Theme:       "plain",
+		SendGraceMs: 1500,
+	})
+	m.askAI("fix auth bug")
+	if m.state != "send_grace" {
+		t.Fatalf("expected send_grace state, got %q", m.state)
+	}
+	if !strings.Contains(m.View().Content, "Holding before send") {
+		t.Fatalf("missing grace bar in view:\n%s", m.View().Content)
+	}
+	// Ctrl+E holds before AI call and restores prompt into composer.
+	var model tea.Model = m
+	model, _ = model.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if m.state != "idle" || m.input != "fix auth bug" {
+		t.Fatalf("expected idle + restored prompt, got state=%q input=%q", m.state, m.input)
+	}
+	// Esc cancels before sending.
+	m.askAI("another prompt")
+	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.state != "idle" {
+		t.Fatalf("expected idle after esc during grace, got %q", m.state)
+	}
+}
