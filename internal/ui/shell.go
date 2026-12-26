@@ -207,9 +207,14 @@ type ShellModel struct {
 	lastSavedPct     float64
 	updateTag        string
 	updating         bool
+	cursorVisible    bool
+	promptHistory    []string
+	promptHistIdx    int
+	promptHistDraft  string
 }
 
 type sendGraceTickMsg struct{}
+type cursorBlinkTickMsg struct{}
 type shellUpdateCheckMsg struct {
 	latest    string
 	hasUpdate bool
@@ -288,12 +293,17 @@ func NewShellModel(cfg ShellConfig) *ShellModel {
 		convTitles:       map[string]string{"main": "Main"},
 		convChildren:     map[string][]string{},
 		orchestratorMode: "auto",
+		cursorVisible:    true,
+		promptHistIdx:    -1,
 	}
 }
 
-// Init starts the spinner tick and a silent background release check.
+// Init starts the spinner tick, cursor blink tick, and a silent background release check.
 func (m *ShellModel) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.spinner.Tick}
+	cmds := []tea.Cmd{
+		m.spinner.Tick,
+		tea.Tick(530*time.Millisecond, func(time.Time) tea.Msg { return cursorBlinkTickMsg{} }),
+	}
 	if m.cfg.CheckUpdate != nil {
 		fn := m.cfg.CheckUpdate
 		cmds = append(cmds, func() tea.Msg {
@@ -312,6 +322,9 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.refreshViewport(false)
 		return m, nil
+	case cursorBlinkTickMsg:
+		m.cursorVisible = !m.cursorVisible
+		return m, tea.Tick(530*time.Millisecond, func(time.Time) tea.Msg { return cursorBlinkTickMsg{} })
 	case sendGraceTickMsg:
 		if m.state != "send_grace" {
 			return m, nil
@@ -917,11 +930,32 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.movePopup(-1)
 			return m, nil
 		}
+		if len(m.promptHistory) > 0 {
+			if m.promptHistIdx == -1 {
+				m.promptHistDraft = m.input
+				m.promptHistIdx = len(m.promptHistory) - 1
+			} else if m.promptHistIdx > 0 {
+				m.promptHistIdx--
+			}
+			m.input = m.promptHistory[m.promptHistIdx]
+			return m, nil
+		}
 		m.vp, _ = m.vp.Update(msg)
 		return m, nil
 	case "down":
 		if m.popupMode != "" {
 			m.movePopup(1)
+			return m, nil
+		}
+		if m.promptHistIdx >= 0 {
+			if m.promptHistIdx < len(m.promptHistory)-1 {
+				m.promptHistIdx++
+				m.input = m.promptHistory[m.promptHistIdx]
+			} else {
+				m.promptHistIdx = -1
+				m.input = m.promptHistDraft
+				m.promptHistDraft = ""
+			}
 			return m, nil
 		}
 		m.vp, _ = m.vp.Update(msg)
@@ -1371,6 +1405,14 @@ func (m *ShellModel) submit() tea.Cmd {
 	if val == "" {
 		return nil
 	}
+	if len(m.promptHistory) == 0 || m.promptHistory[len(m.promptHistory)-1] != val {
+		m.promptHistory = append(m.promptHistory, val)
+		if len(m.promptHistory) > 50 {
+			m.promptHistory = m.promptHistory[len(m.promptHistory)-50:]
+		}
+	}
+	m.promptHistIdx = -1
+	m.promptHistDraft = ""
 	if strings.HasPrefix(val, "/") {
 		return m.handleSlash(val)
 	}
@@ -1378,7 +1420,7 @@ func (m *ShellModel) submit() tea.Cmd {
 	switch kind {
 	case IntentGreeting:
 		m.appendUser(val)
-		m.transcript = append(m.transcript, m.greetingReply(val))
+		m.appendAssistant(m.greetingReply(val), "")
 		m.refreshViewport(true)
 		return nil
 	case IntentStatus:
@@ -2018,7 +2060,7 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 		m.goMainChat()
 		m.refreshViewport(false)
 		return nil
-	case "threads":
+	case "threads", "history":
 		m.reloadTree()
 		m.state = "tree_picker"
 		m.refreshViewport(false)
@@ -2525,7 +2567,7 @@ func (m *ShellModel) View() tea.View {
 	if m.cfg.LocalOnly {
 		composerModel = ""
 	}
-	mainParts = append(mainParts, RenderComposerBox(m.input, m.modeText(), composerModel, m.cfg.Budget, cw, m.cfg.Theme))
+	mainParts = append(mainParts, RenderComposerBoxWithCursor(m.input, m.modeText(), composerModel, m.cfg.Budget, cw, m.cfg.Theme, m.cursorVisible))
 	hint := "enter send · pgup/pgdn scroll · / cmds · @ files · ctrl+o details · ctrl+e edit · ctrl+c x2 quit"
 	if Breakpoint(cw) == "compact" {
 		hint = "enter · / · ctrl+o · ctrl+c"

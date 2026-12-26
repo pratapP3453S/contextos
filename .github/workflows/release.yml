@@ -30,6 +30,7 @@ jobs:
             ext: ".exe"
             archive: zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

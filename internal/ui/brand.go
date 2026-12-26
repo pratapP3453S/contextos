@@ -248,11 +248,16 @@ func RenderUserCard(query string, width int, theme string) string {
 	return "\n" + box.Render(query) + "\n"
 }
 
-// RenderComposerBox renders a rounded elevated composer card with an emerald
-// prompt arrow, placeholder when empty, and honest mode/model footer inside.
+// RenderComposerBox renders a rounded elevated composer card with a static cursor.
+func RenderComposerBox(input, modeText, model string, budget, width int, theme string) string {
+	return RenderComposerBoxWithCursor(input, modeText, model, budget, width, theme, true)
+}
+
+// RenderComposerBoxWithCursor renders a rounded elevated composer card with a
+// blinking emerald cursor, placeholder when empty, and honest mode/model footer.
 // Callers MUST pass model="" when running in LocalOnly mode so no unconfigured
 // default model name is displayed.
-func RenderComposerBox(input, modeText, model string, budget, width int, theme string) string {
+func RenderComposerBoxWithCursor(input, modeText, model string, budget, width int, theme string, cursorOn bool) string {
 	w := width
 	if w < 30 {
 		w = 30
@@ -264,22 +269,24 @@ func RenderComposerBox(input, modeText, model string, budget, width int, theme s
 	if useColor {
 		arrow = styleFor(pal.Primary, true).Bold(true).Render("❯ ")
 	}
+	cursor := " "
+	if cursorOn {
+		cursor = "▌"
+		if useColor {
+			cursor = styleFor(pal.Primary, true).Render("▌")
+		}
+	}
 	prompt := input
 	if prompt == "" {
 		ph := `Ask anything… "explain project" or type / for commands`
 		if w < 60 {
 			ph = "Ask anything… or type /"
 		}
-		prompt = styleFor(pal.Muted, useColor).Render(ph)
-	}
-	cursor := "▌"
-	if useColor {
-		cursor = styleFor(pal.Primary, true).Render("▌")
+		prompt = cursor + styleFor(pal.Muted, useColor).Render(ph)
+	} else {
+		prompt = input + cursor
 	}
 	line1 := arrow + prompt
-	if input != "" {
-		line1 = arrow + input + cursor
-	}
 
 	bLabel := fmt.Sprintf("budget %dk", budget/1000)
 	if budget < 1000 {

@@ -30,10 +30,23 @@ func ExtractInlineIntent(reply string) (cleaned, intent string) {
 		if trimmed == "" {
 			continue
 		}
-		upper := strings.ToUpper(trimmed)
-		if strings.HasPrefix(upper, "INTENT:") {
-			intent = strings.TrimSpace(trimmed[len("INTENT:"):])
-			intent = strings.Trim(intent, "`\"'")
+		upper := strings.ToUpper(strings.TrimLeft(trimmed, "-*• "))
+		var raw string
+		switch {
+		case strings.HasPrefix(upper, "INTENT:"):
+			raw = trimmed[strings.Index(strings.ToUpper(trimmed), "INTENT:")+len("INTENT:"):]
+		case strings.HasPrefix(upper, "INTE:"):
+			raw = trimmed[strings.Index(strings.ToUpper(trimmed), "INTE:")+len("INTE:"):]
+		default:
+			break
+		}
+		if raw != "" || strings.HasPrefix(upper, "INTENT:") || strings.HasPrefix(upper, "INTE:") {
+			intent = strings.Trim(strings.TrimSpace(raw), "`\"'.")
+			// Strip boilerplate "none" lines without saving them as real commit intents.
+			il := strings.ToLower(intent)
+			if il == "" || il == "none" || il == "n/a" || strings.HasPrefix(il, "none ") || strings.HasPrefix(il, "none—") || strings.HasPrefix(il, "none-") || strings.Contains(il, "no code changes") {
+				intent = ""
+			}
 			if len(intent) > 160 {
 				intent = intent[:157] + "..."
 			}
