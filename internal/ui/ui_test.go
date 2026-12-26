@@ -764,3 +764,82 @@ func TestInFlightEditAndAttachments(t *testing.T) {
 		t.Fatalf("expected 0 attachments after detach, got %d", len(m.attachments))
 	}
 }
+
+func TestBracketedPasteIntoAPIKeyAndComposer(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m := NewShellModel(ShellConfig{
+		Banner: BannerInfo{Repo: "demo", Branch: "main", Languages: "go", Files: 1},
+		Theme:  "plain",
+	})
+	var model tea.Model = m
+
+	// Paste into main composer.
+	model, _ = model.Update(tea.PasteMsg{Content: "explain apps/dms"})
+	if m.input != "explain apps/dms" {
+		t.Fatalf("composer paste failed: got %q", m.input)
+	}
+
+	// Paste into /ai-provider Secret API key field (strips CR/LF & whitespace).
+	m.state = "provider_form"
+	m.providerForm = newProviderForm(nil)
+	m.providerForm.Field = 4
+	m.providerForm.KeySource = "keyring"
+	model, _ = model.Update(tea.PasteMsg{Content: "  sk-or-v1-abc123\r\n"})
+	if m.providerForm.Secret != "sk-or-v1-abc123" {
+		t.Fatalf("API key paste failed: got %q", m.providerForm.Secret)
+	}
+
+	// Paste into Settings edit buffer.
+	m.state = "settings_modal"
+	sm := NewSettingsModal(config.Default(), StatusBarInfo{Repo: "demo"}, nil, "auto")
+	sm.Editing = true
+	m.settingsModal = sm
+	model, _ = model.Update(tea.PasteMsg{Content: "Pratap\r\n"})
+	if m.settingsModal.EditBuf != "Pratap" {
+		t.Fatalf("settings paste failed: got %q", m.settingsModal.EditBuf)
+	}
+
+	// Paste into Commit modal edit buffer.
+	m.state = "commit_modal"
+	cm := NewCommitModal(nil, "", "")
+	cm.EditField = "message"
+	m.commitModal = cm
+	model, _ = model.Update(tea.PasteMsg{Content: "fix: paste support\n"})
+	if m.commitModal.EditBuf != "fix: paste support" {
+		t.Fatalf("commit paste failed: got %q", m.commitModal.EditBuf)
+	}
+}
+
+func TestSyncActiveProviderStateLive(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	ks := config.NewMemoryKeyring()
+	ps := config.NewProviderStoreAtPath(filepath.Join(t.TempDir(), "providers.json"), ks)
+	m := NewShellModel(ShellConfig{
+		Banner:         BannerInfo{Repo: "demo", Branch: "main", Languages: "go", Files: 1},
+		Theme:          "plain",
+		LocalOnly:      true,
+		Provider:       "gemini",
+		Model:          "gemini-2.5-flash",
+		ProvidersStore: ps,
+	})
+	// Local mode must NOT display unconfigured default model name in composer.
+	if strings.Contains(m.View().Content, "gemini-2.5-flash") {
+		t.Fatalf("local mode leaked unconfigured default model:\n%s", m.View().Content)
+	}
+	// Adding openrouter switches live state immediately.
+	if err := ps.Add(config.ProviderProfile{Name: "or-free", Provider: "openrouter", Model: "openrouter/free", KeySource: "keyring"}, "sk-or-123456"); err != nil {
+		t.Fatal(err)
+	}
+	m.reloadProfiles()
+	m.syncActiveProviderState()
+	if m.cfg.LocalOnly || m.cfg.Provider != "openrouter" || m.cfg.Model != "openrouter/free" {
+		t.Fatalf("expected live openrouter active, got local=%v prov=%q model=%q", m.cfg.LocalOnly, m.cfg.Provider, m.cfg.Model)
+	}
+	// Deleting the only profile flips straight back to LocalOnly.
+	_ = ps.Delete("or-free")
+	m.reloadProfiles()
+	m.syncActiveProviderState()
+	if !m.cfg.LocalOnly {
+		t.Fatal("expected LocalOnly=true after deleting last provider")
+	}
+}

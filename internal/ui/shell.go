@@ -402,6 +402,9 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.startPatchReview(msg.answer)
 		m.refreshViewport(true)
 		return m, nil
+	case tea.PasteMsg:
+		m.insertPastedText(msg.Content)
+		return m, nil
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
@@ -516,6 +519,15 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.state == "commit_modal" && m.commitModal != nil {
+		if key == "ctrl+v" && m.commitModal.EditField != "" {
+			if txt := m.readClipboardText(); txt != "" {
+				m.insertPastedText(txt)
+			} else {
+				m.commitModal.ErrMsg = "clipboard is empty or unavailable"
+			}
+			m.refreshViewport(false)
+			return m, nil
+		}
 		switch m.commitModal.HandleKey(msg) {
 		case "close":
 			m.commitModal = nil
@@ -537,6 +549,7 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				m.commitModal = nil
 				m.state = "idle"
+				m.refreshViewport(true)
 			})
 		}
 		m.refreshViewport(false)
@@ -544,6 +557,15 @@ func (m *ShellModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.state == "settings_modal" && m.settingsModal != nil {
+		if key == "ctrl+v" && m.settingsModal.Editing {
+			if txt := m.readClipboardText(); txt != "" {
+				m.insertPastedText(txt)
+			} else {
+				m.settingsModal.ErrMsg = "clipboard is empty or unavailable"
+			}
+			m.refreshViewport(false)
+			return m, nil
+		}
 		action := m.settingsModal.HandleKey(msg)
 		switch {
 		case action == "close":
@@ -972,6 +994,7 @@ func (m *ShellModel) handleProvidersKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 				m.providersMsg = "error: " + err.Error()
 			} else {
 				m.reloadProfiles()
+				m.syncActiveProviderState()
 				m.providersMsg = "Default set to " + name
 			}
 		}
@@ -989,6 +1012,7 @@ func (m *ShellModel) handleProvidersKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 					m.providersMsg = "error: " + err.Error()
 				} else {
 					m.reloadProfiles()
+					m.syncActiveProviderState()
 					m.providersMsg = "Deleted " + name
 				}
 			})
@@ -1021,7 +1045,7 @@ func (m *ShellModel) testProviderCmd(prof config.ProviderProfile) tea.Cmd {
 		_, err = prov.Generate(ctx, llm.Request{
 			Model:     prof.Model,
 			Messages:  []llm.ChatMessage{{Role: "user", Content: "ping"}},
-			MaxTokens: 16,
+			MaxTokens: 32,
 		})
 		if err != nil {
 			return shellProviderTestMsg{name: prof.Name, msg: "FAIL (" + err.Error() + ")"}
@@ -1101,10 +1125,17 @@ func (m *ShellModel) handleProviderFormKey(msg tea.KeyPressMsg) (tea.Model, tea.
 			return m, nil
 		}
 		m.reloadProfiles()
-		m.cfg.LocalOnly = false
+		m.syncActiveProviderState()
 		m.providersMsg = "Saved " + prof.Name
 		m.providerForm = nil
 		m.state = "providers"
+		return m, nil
+	case "ctrl+v":
+		if txt := m.readClipboardText(); txt != "" {
+			m.insertPastedText(txt)
+			return m, nil
+		}
+		f.ErrMsg = "clipboard is empty or unavailable"
 		return m, nil
 	case "backspace":
 		switch f.Field {
@@ -1561,6 +1592,52 @@ func (m *ShellModel) beginPromptEdit() {
 	m.clearPopup()
 }
 
+func (m *ShellModel) readClipboardText() string {
+	cacheDir := filepath.Join(m.cfg.RepoRoot, ".cos", "cache", "attachments")
+	if m.cfg.RepoRoot == "" {
+		cacheDir = filepath.Join(".cos", "cache", "attachments")
+	}
+	res, err := attach.ReadClipboard(cacheDir)
+	if err != nil {
+		return ""
+	}
+	return res.Text
+}
+
+// insertPastedText routes bracketed paste (Ctrl+V / Ctrl+Shift+V / Right-Click
+// paste / Shift+Insert) into whichever input field is currently active.
+// Single-line fields strip CR/LF so pasted API keys never pick up stray newlines.
+func (m *ShellModel) insertPastedText(raw string) {
+	if raw == "" {
+		return
+	}
+	singleLine := strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", "")
+	switch {
+	case m.state == "provider_form" && m.providerForm != nil:
+		f := m.providerForm
+		val := strings.TrimSpace(singleLine)
+		switch f.Field {
+		case 0:
+			f.Name += val
+		case 2:
+			f.Model += val
+		case 4:
+			if f.KeySource == "keyring" {
+				f.Secret += val
+			} else {
+				f.EnvVar += val
+			}
+		}
+	case m.state == "settings_modal" && m.settingsModal != nil && m.settingsModal.Editing:
+		m.settingsModal.EditBuf += singleLine
+	case m.state == "commit_modal" && m.commitModal != nil && m.commitModal.EditField != "":
+		m.commitModal.EditBuf += singleLine
+	case m.state == "idle":
+		m.input += strings.ReplaceAll(raw, "\r\n", "\n")
+		m.updatePopup()
+	}
+}
+
 func (m *ShellModel) pasteFromClipboard() {
 	cacheDir := filepath.Join(m.cfg.RepoRoot, ".cos", "cache", "attachments")
 	if m.cfg.RepoRoot == "" {
@@ -1577,9 +1654,11 @@ func (m *ShellModel) pasteFromClipboard() {
 		return
 	}
 	if res.Text != "" {
-		m.input += res.Text
+		m.input += strings.ReplaceAll(res.Text, "\r\n", "\n")
 		m.updatePopup()
+		return
 	}
+	m.transcript = append(m.transcript, "(clipboard is empty)")
 }
 
 func (m *ShellModel) attachFile(path string) {
@@ -1819,19 +1898,20 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 	case "setup":
 		return m.handleSlash("/setting")
 	case "budget":
+		m.appendUser(val)
 		if len(args) == 0 {
-			m.transcript = append(m.transcript, fmt.Sprintf("Budget: %d", m.cfg.Budget))
+			m.appendAssistant(fmt.Sprintf("Token budget: **`%d`** tokens.\n\nChange with `/budget <number >= 500>` or in `/setting`.", m.cfg.Budget), "")
 			m.refreshViewport(true)
 			return nil
 		}
 		var n int
 		if _, err := fmt.Sscanf(args[0], "%d", &n); err != nil || n < 500 {
-			m.transcript = append(m.transcript, "Usage: /budget <number >= 500>")
+			m.appendAssistant("Usage: `/budget <number >= 500>`", "")
 			m.refreshViewport(true)
 			return nil
 		}
 		m.cfg.Budget = n
-		m.transcript = append(m.transcript, fmt.Sprintf("Budget set to %d tokens.", n))
+		m.appendAssistant(fmt.Sprintf("Token budget set to **`%d`** tokens.", n), "")
 		m.refreshViewport(true)
 		return nil
 	case "model":
@@ -1899,15 +1979,17 @@ func (m *ShellModel) handleSlash(val string) tea.Cmd {
 		}
 		m.reloadProfiles()
 		var lines []string
-		lines = append(lines, "Orchestrator: "+m.orchestratorMode)
+		lines = append(lines, "**Orchestrator mode:** `"+m.orchestratorMode+"`")
 		for _, r := range orchestrator.ValidRoles {
 			if p, ok := orchestrator.PickProfile(m.profiles, r); ok {
-				lines = append(lines, fmt.Sprintf("  %-10s → %s (%s)", r, p.Name, p.Model))
+				lines = append(lines, fmt.Sprintf("- **`%s`** → %s (`%s`)", r, p.Name, p.Model))
 			} else {
-				lines = append(lines, fmt.Sprintf("  %-10s → (local / env)", r))
+				lines = append(lines, fmt.Sprintf("- **`%s`** → _(local / default)_", r))
 			}
 		}
-		m.transcript = append(m.transcript, strings.Join(lines, "\n"))
+		lines = append(lines, "", "_Toggle with `/orchestrator auto|off` or assign roles in `/setting → Orchestrator`._")
+		m.appendUser(val)
+		m.appendAssistant(strings.Join(lines, "\n"), "")
 		m.refreshViewport(true)
 		return nil
 	case "branch":
@@ -2444,7 +2526,7 @@ func (m *ShellModel) View() tea.View {
 		composerModel = ""
 	}
 	mainParts = append(mainParts, RenderComposerBox(m.input, m.modeText(), composerModel, m.cfg.Budget, cw, m.cfg.Theme))
-	hint := "enter send · pgup/pgdn scroll · / cmds · @ files · ctrl+o details · ctrl+e edit · ctrl+c quit"
+	hint := "enter send · pgup/pgdn scroll · / cmds · @ files · ctrl+o details · ctrl+e edit · ctrl+c x2 quit"
 	if Breakpoint(cw) == "compact" {
 		hint = "enter · / · ctrl+o · ctrl+c"
 	}
@@ -2476,6 +2558,39 @@ func (m *ShellModel) reloadProfiles() {
 	if m.selectedProvider < 0 {
 		m.selectedProvider = 0
 	}
+}
+
+// syncActiveProviderState updates live header/composer mode, provider, and
+// model immediately whenever a profile is added, edited, defaulted, or deleted.
+func (m *ShellModel) syncActiveProviderState() {
+	if len(m.profiles) == 0 {
+		m.cfg.LocalOnly = true
+		return
+	}
+	active := m.profiles[0]
+	for _, p := range m.profiles {
+		if p.IsDefault {
+			active = p
+			break
+		}
+	}
+	m.cfg.Provider = active.Provider
+	if active.Model != "" {
+		m.cfg.Model = active.Model
+	} else {
+		m.cfg.Model = llm.DefaultModel(active.Provider)
+	}
+	// Flip out of LocalOnly when the active profile uses keyring (stored on save)
+	// or when its env var is actually populated.
+	if active.KeySource == "env" && active.EnvVar != "" {
+		if sec, err := config.ResolveSecret(active, nil); err == nil && strings.TrimSpace(sec) != "" {
+			m.cfg.LocalOnly = false
+			return
+		}
+		m.cfg.LocalOnly = true
+		return
+	}
+	m.cfg.LocalOnly = false
 }
 
 func (m *ShellModel) reloadTree() {

@@ -206,9 +206,14 @@ func RenderProviderForm(f *ProviderFormState, width int, theme string) string {
 		roleParts = append(roleParts, fmt.Sprintf("%d:%s%s", i+1, box, r))
 	}
 
+	provLabel := f.Provider
+	switch strings.ToLower(f.Provider) {
+	case "gemini", "openrouter", "groq":
+		provLabel += " (free tier available)"
+	}
 	rows := []string{
 		"Name:       " + f.Name,
-		"Provider:   < " + f.Provider + " >",
+		"Provider:   < " + provLabel + " >",
 		"Model:      " + f.Model,
 		"Key source: < " + f.KeySource + " >",
 		keyLabel,
@@ -233,7 +238,7 @@ func RenderProviderForm(f *ProviderFormState, width int, theme string) string {
 		sb.WriteString(border.Render("│ ") + styleFor(pal.Error, color).Render(errLine) + border.Render(" │") + "\n")
 	}
 	sb.WriteString(border.Render("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
-	footer := "[↑/↓/tab] field · [←/→] switch · [1-5] toggle role · [enter] save · [esc] cancel"
+	footer := "[↑/↓/tab] field · [←/→] switch · [ctrl+v] paste · [1-5] role · [enter] save · [esc] cancel"
 	sb.WriteString(muted.Render(truncate(footer, w)))
 	return sb.String()
 }

@@ -294,7 +294,7 @@ func (s *SettingsModal) Render(width int, theme string) string {
 	if w < 80 {
 		// Stacked narrow layout: compact category bar above detail panel.
 		var sb strings.Builder
-		sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", maxInt(0, inner-len(title)-1))+"╮") + "\n")
+			sb.WriteString(border.Render("╭─ "+truncate(title, inner)+" "+strings.Repeat("─", maxInt(0, w-4-lipglossWidth(truncate(title, inner))))+"╮") + "\n")
 		cur := SettingsSections[s.Section]
 		nav := fmt.Sprintf("[%d/%d] %s  (↑/↓ section · tab panel)", s.Section+1, len(SettingsSections), cur)
 		sb.WriteString(border.Render("│ ") + active.Render(padRight(truncate(nav, inner), inner)) + border.Render(" │") + "\n")

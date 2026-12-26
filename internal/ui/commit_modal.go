@@ -141,9 +141,9 @@ func (c *CommitModal) Render(width int, theme string) string {
 	border := styleFor(pal.Primary, color)
 	muted := styleFor(pal.Muted, color)
 
-	title := fmt.Sprintf("Save Point / Commit (%d/%d selected)", len(c.SelectedPaths()), len(c.Files))
+	title := truncate(fmt.Sprintf("Save Point / Commit (%d/%d selected)", len(c.SelectedPaths()), len(c.Files)), inner)
 	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+truncate(title, inner)+" "+strings.Repeat("─", maxInt(0, inner-len(title)-1))+"╮") + "\n")
+	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", maxInt(0, w-4-lipglossWidth(title)))+"╮") + "\n")
 	if len(c.Files) == 0 {
 		sb.WriteString(border.Render("│ ") + padRight("No changed files.", inner) + border.Render(" │") + "\n")
 	} else {
