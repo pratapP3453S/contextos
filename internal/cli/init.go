@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/rules"
 	"github.com/pratapP3453S/contextos/internal/store"
+	"github.com/pratapP3453S/contextos/internal/ui"
 	"github.com/pratapP3453S/contextos/internal/wiki"
 	"github.com/spf13/cobra"
 )
@@ -21,10 +23,13 @@ import (
 type InitOptions struct {
 	Force   bool
 	NoRules bool
+	Yes     bool
+	In      io.Reader
+	Out     io.Writer
 }
 
 func newInitCmd() *cobra.Command {
-	var force, noRules bool
+	var force, noRules, yes bool
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize .cos in a repository",
@@ -34,11 +39,12 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return initRepoWithOptions(cmd.Context(), repo, InitOptions{Force: force, NoRules: noRules})
+			return initRepoWithOptions(cmd.Context(), repo, InitOptions{Force: force, NoRules: noRules, Yes: yes})
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "initialize even when the folder is not a code project")
 	cmd.Flags().BoolVar(&noRules, "no-rules", false, "do not write AGENTS.md and CLAUDE.md rule blocks")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "automatically add local .cos entries to .gitignore")
 	return cmd
 }
 
@@ -125,9 +131,75 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 			fmt.Println("Agent rules updated:", strings.Join(changed, ", "))
 		}
 	}
-	fmt.Println("Reminder: add .cos/index.db* and .cos/cache/ to .gitignore (not modified automatically).")
+	maybeUpdateGitignore(repo, opts)
 	fmt.Println("Tip: connect Antigravity / Claude Code / Cursor with 'cos mcp install --target all'")
 	return nil
+}
+
+// maybeUpdateGitignore asks permission (unless --yes) before appending only
+// missing local ContextOS entries (.cos/index.db*, .cos/cache/) to .gitignore.
+func maybeUpdateGitignore(repo string, opts InitOptions) {
+	required := []string{".cos/index.db*", ".cos/cache/"}
+	giPath := filepath.Join(repo, ".gitignore")
+	existing := ""
+	if data, err := os.ReadFile(giPath); err == nil {
+		existing = string(data)
+	}
+	present := map[string]bool{}
+	for _, ln := range strings.Split(existing, "\n") {
+		present[strings.TrimSpace(ln)] = true
+	}
+	var missing []string
+	for _, entry := range required {
+		if !present[entry] {
+			missing = append(missing, entry)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	approved, prompted := ui.PromptConfirm(ui.PromptConfig{
+		Title:    "Update .gitignore?",
+		Message:  "Add " + strings.Join(missing, " and ") + " (keeps .cos/memory/ tracked for your team).",
+		YesLabel: "Add to .gitignore",
+		NoLabel:  "Skip",
+		AutoYes:  opts.Yes,
+		In:       opts.In,
+		Out:      out,
+	})
+	if !approved {
+		if !prompted {
+			fmt.Fprintf(out, "Reminder: add %s to .gitignore (re-run with --yes to update automatically).\n", strings.Join(missing, " and "))
+		} else {
+			fmt.Fprintf(out, "Skipped .gitignore update. Reminder: add %s manually.\n", strings.Join(missing, " and "))
+		}
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString(existing)
+	if len(existing) > 0 && !strings.HasSuffix(existing, "\n") {
+		b.WriteByte('\n')
+	}
+	if len(existing) > 0 && !strings.HasSuffix(strings.TrimRight(existing, " \t"), "\n\n") {
+		b.WriteByte('\n')
+	}
+	if !strings.Contains(existing, "# ContextOS local files") {
+		b.WriteString("# ContextOS local files\n")
+	}
+	for _, entry := range missing {
+		b.WriteString(entry + "\n")
+	}
+	if err := os.WriteFile(giPath, []byte(b.String()), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not update .gitignore: %v\n", err)
+		return
+	}
+	fmt.Fprintf(out, "Updated .gitignore with: %s\n", strings.Join(missing, ", "))
 }
 
 var manifestNames = []string{
