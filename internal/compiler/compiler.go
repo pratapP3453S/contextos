@@ -375,6 +375,9 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		if saved < 0 {
 			saved = 0
 		}
+		if used > 0 && saved >= 99.5 {
+			saved = 99.0
+		}
 		res.SavedPercent = saved
 	}
 

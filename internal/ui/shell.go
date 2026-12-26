@@ -411,6 +411,15 @@ func (m *ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshViewport(true)
 			return m, nil
 		}
+		if strings.TrimSpace(msg.answer) == "" {
+			model := m.cfg.Model
+			if model == "" {
+				model = "model"
+			}
+			m.appendAssistant(fmt.Sprintf("_No reply text returned by **`%s`** after %.1fs — free/reasoning models sometimes spend all tokens thinking or return empty content. Try asking again or switch model in `/ai-provider`._", model, elapsed.Seconds()), msg.footer)
+			m.refreshViewport(true)
+			return m, nil
+		}
 		m.appendAssistant(msg.answer, msg.footer)
 		m.startPatchReview(msg.answer)
 		m.refreshViewport(true)
@@ -2532,9 +2541,13 @@ func (m *ShellModel) View() tea.View {
 
 	drawerShown := ""
 	if m.drawer != nil {
-		drawerShown = m.drawer.Render(cw, m.cfg.Theme)
-		if drawerShown != "" {
-			mainParts = append(mainParts, drawerShown)
+		// While actively thinking/streaming and collapsed, render the live animated
+		// progress line below instead of a static drawer duplicate.
+		if m.drawer.Expanded || (m.state != "thinking" && m.state != "streaming") {
+			drawerShown = m.drawer.Render(cw, m.cfg.Theme)
+			if drawerShown != "" {
+				mainParts = append(mainParts, drawerShown)
+			}
 		}
 	}
 
@@ -2548,10 +2561,24 @@ func (m *ShellModel) View() tea.View {
 		mainParts = append(mainParts, styleFor(PaletteFor(m.cfg.Theme).Warning, ShouldUseColor(m.cfg.Theme)).Render(truncate(line, cw)))
 	}
 	if m.state == "thinking" || m.state == "streaming" {
-		if m.state == "thinking" && drawerShown == "" {
-			mainParts = append(mainParts, fmt.Sprintf("%s thinking (%dms)", m.spinner.View(), time.Since(m.startTime).Milliseconds()))
-		} else if m.state == "streaming" && m.streaming != "" {
+		pal := PaletteFor(m.cfg.Theme)
+		useColor := ShouldUseColor(m.cfg.Theme)
+		elapsedSec := time.Since(m.startTime).Seconds()
+		stage := "Thinking"
+		if m.drawer != nil && strings.TrimSpace(m.drawer.Output) != "" {
+			stage = m.drawer.Output
+		}
+		if m.state == "streaming" && m.streaming != "" {
 			mainParts = append(mainParts, m.streaming)
+			status := fmt.Sprintf("%s Streaming reply · %d chars · %.1fs · ctrl+o details", m.spinner.View(), len([]rune(m.streaming)), elapsedSec)
+			mainParts = append(mainParts, styleFor(pal.Primary, useColor).Render(truncate(status, cw)))
+		} else {
+			waitHint := ""
+			if elapsedSec >= 8 {
+				waitHint = " · waiting on provider"
+			}
+			status := fmt.Sprintf("%s %s · %.1fs%s · ctrl+o details · esc cancel", m.spinner.View(), stage, elapsedSec, waitHint)
+			mainParts = append(mainParts, styleFor(pal.Primary, useColor).Render(truncate(status, cw)))
 		}
 	}
 	if p := m.renderActivePopup(); p != "" {
@@ -2677,7 +2704,14 @@ func (m *ShellModel) switchConversation(id string) {
 		m.transcript = cp
 	} else if m.cfg.LoadConv != nil {
 		if tr, reasoning, events, ok := m.cfg.LoadConv(id); ok {
-			m.transcript = tr
+			m.transcript = nil
+			for _, entry := range tr {
+				if strings.HasPrefix(entry, "❯ ") {
+					m.appendUser(strings.TrimPrefix(entry, "❯ "))
+				} else {
+					m.appendAssistant(entry, "")
+				}
+			}
 			if m.drawer != nil {
 				m.drawer.Reset()
 				m.drawer.Active = false

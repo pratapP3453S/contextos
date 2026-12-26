@@ -436,14 +436,14 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 			}
 		}
 	} else {
-		emit("impl", "running", "Thinking", provider.Name()+" · "+cfg.Model, 0, 0)
+		emit("impl", "running", "Waiting for AI", provider.Name()+" · "+cfg.Model, 0, 0)
 		llmStart := time.Now()
 		resp, err = provider.Generate(ctx, llm.Request{
 			Model:       cfg.Model,
 			System:      sysPrompt,
 			Messages:    msgs,
 			Attachments: llmAttachments,
-			MaxTokens:   2048,
+			MaxTokens:   4096,
 			Temperature: 0.2,
 			OnChunk:     onChunk,
 		})
@@ -493,7 +493,7 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 
 	// Progressively build local Q&A knowledge for future zero-token offline lookups:
 	// save ONLY clean general/explanation answers (never code patches or error replies).
-	if !opts.DryRun && opts.AmendDraft == "" && verify.ExtractDiffFromResponse(resp.Content) == "" && isKnowledgeWorthyQuestion(opts.Query) {
+	if !opts.DryRun && opts.AmendDraft == "" && strings.TrimSpace(resp.Content) != "" && verify.ExtractDiffFromResponse(resp.Content) == "" && isKnowledgeWorthyQuestion(opts.Query) {
 		targetMod := ""
 		if len(compiled.Anchors) > 0 {
 			targetMod = compiled.Anchors[0]
