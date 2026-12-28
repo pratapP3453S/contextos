@@ -29,10 +29,10 @@ func PaletteFor(theme string) Palette {
 		}
 	case "plain":
 		return Palette{}
-	default: // auto / dark
+		default: // auto / dark
 		return Palette{
-			Primary: "#00e57a", Success: "#34d399", Warning: "#fbbf24", Error: "#f87171",
-			Muted: "#8b949e", Border: "#2d3733", Text: "#f3f5f4", Surface: "#111714", Highlight: "#142a1f",
+			Primary: "#23e08a", Success: "#3ee59c", Warning: "#f6c453", Error: "#ff6b6b",
+			Muted: "#7d9188", Border: "#1f332b", Text: "#e9f2ec", Surface: "#0e1a15", Highlight: "#123326",
 		}
 	}
 }
@@ -48,10 +48,13 @@ func IsTTY() bool {
 
 // ShouldUseColor reports whether ANSI color should be used.
 func ShouldUseColor(theme string) bool {
-	if theme == "plain" || os.Getenv("NO_COLOR") != "" || !IsTTY() {
+	if theme == "plain" || os.Getenv("NO_COLOR") != "" {
 		return false
 	}
-	return true
+	if os.Getenv("CLICOLOR_FORCE") == "1" || os.Getenv("COS_FORCE_COLOR") == "1" {
+		return true
+	}
+	return IsTTY()
 }
 
 // LayoutWidth clamps a terminal width to a readable range.

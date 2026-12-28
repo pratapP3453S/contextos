@@ -51,35 +51,28 @@ func (c *ConfirmModal) HandleKey(msg tea.KeyPressMsg) (confirmed bool, closed bo
 	return false, false
 }
 
-// Render renders the modal cleanly at any terminal width.
+// Render renders the confirmation dialog content (framed by RenderModalOverlay).
 func (c ConfirmModal) Render(width int, theme string) string {
 	w := LayoutWidth(width)
 	if w > 64 {
 		w = 64
 	}
-	inner := w - 4
-	if inner < 16 {
-		inner = 16
-	}
 	pal := PaletteFor(theme)
 	color := ShouldUseColor(theme)
 
-	title := truncate(c.Title, inner)
-	topFill := w - 4 - lipglossWidth(title)
-	if topFill < 0 {
-		topFill = 0
-	}
-	borderColor := pal.Primary
+	headStyle := styleFor(pal.Primary, color).Bold(true)
+	prefix := ""
 	if c.Danger {
-		borderColor = pal.Error
+		headStyle = styleFor(pal.Error, color).Bold(true)
+		prefix = "⚠ "
 	}
-	border := styleFor(borderColor, color)
 
 	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", topFill)+"╮") + "\n")
-	for _, line := range wrapText(c.Message, inner) {
-		sb.WriteString(border.Render("│ ") + padRight(truncate(line, inner), inner) + border.Render(" │") + "\n")
+	sb.WriteString(headStyle.Render(truncate(prefix+c.Title, w)) + "\n\n")
+	for _, line := range wrapText(c.Message, w) {
+		sb.WriteString(truncate(line, w) + "\n")
 	}
+	sb.WriteString("\n")
 	cancelLabel := "[ Cancel ]"
 	confirmLabel := "[ " + c.ConfirmText + " ]"
 	if c.FocusCancel {
@@ -93,13 +86,6 @@ func (c ConfirmModal) Render(width int, theme string) string {
 		}
 		confirmLabel = styleFor(hl, color).Bold(true).Render("▸ " + confirmLabel)
 	}
-	btnLine := cancelLabel + "   " + confirmLabel
-	visLen := lipglossWidth("  [ Cancel ]     [ " + c.ConfirmText + " ]")
-	pad := inner - visLen
-	if pad < 0 {
-		pad = 0
-	}
-	sb.WriteString(border.Render("│ ") + btnLine + strings.Repeat(" ", pad) + border.Render(" │") + "\n")
-	sb.WriteString(border.Render("╰" + strings.Repeat("─", w-2) + "╯"))
+	sb.WriteString(cancelLabel + "   " + confirmLabel)
 	return sb.String()
 }

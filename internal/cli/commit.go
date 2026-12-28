@@ -56,12 +56,12 @@ func newCommitCmd() *cobra.Command {
 	return cmd
 }
 
-// filterLocalCosFiles removes local-only .cos files (database and cache) from
+// filterLocalCosFiles removes local-only .cos files (database, cache, NOW.md) from
 // the auto-stage candidates.
 func filterLocalCosFiles(paths []string) []string {
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
-		if strings.HasPrefix(p, ".cos/index.db") || strings.HasPrefix(p, ".cos/cache/") {
+		if strings.HasPrefix(p, ".cos/index.db") || strings.HasPrefix(p, ".cos/cache/") || p == ".cos/wiki/NOW.md" {
 			continue
 		}
 		out = append(out, p)
@@ -103,6 +103,10 @@ func RunSmartCommit(ctx context.Context, opts SmartCommitOptions) (string, bool,
 		return "", false, err
 	}
 	changed = filterLocalCosFiles(changed)
+	if len(changed) == 0 {
+		fmt.Fprintln(out, "Nothing to commit.")
+		return "", false, nil
+	}
 	sensitive := git.FindSensitiveFiles(changed)
 	sensitiveSet := map[string]bool{}
 	for _, s := range sensitive {
@@ -299,6 +303,13 @@ confirm:
 		}
 	}
 	_ = memory.ClearCommittedIntents(cosDir, staged)
+	// Refresh handoff state locally (0 AI tokens) now that committed intents are cleared.
+	if dbErr == nil {
+		_, _ = wiki.UpdateNow(ctx, db, opts.Repo)
+	}
+	if !opts.NoAI {
+		EnqueueAutoWikiEnrich(opts.Repo, staged, sha)
+	}
 	fmt.Fprintf(out, "Committed %s (%d file(s))\n", sha, len(staged))
 	return sha, true, nil
 }

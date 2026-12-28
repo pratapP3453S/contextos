@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pratapP3453S/contextos/internal/graph"
 	"github.com/pratapP3453S/contextos/internal/store"
@@ -19,6 +22,7 @@ func newBlastCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "blast-radius <file|symbol>",
 		Short: "Show files affected by changing a file or symbol",
+		Long:  "Show files affected by changing a file, or exact calling functions (with path:line) affected by changing a symbol. Accepts a file path, qualified/short symbol name, or file.go:Symbol.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repo, err := resolveRepo()
@@ -55,27 +59,78 @@ func RunBlastRadius(ctx context.Context, repo, target string, depth int, jsonOut
 	}
 	cg := graph.Build(gd)
 
-	fileID, resolvedPath := resolveTargetFile(cg, target)
-	if fileID == 0 {
+	bt := graph.ResolveBlastTarget(cg, target)
+	if bt.FileID == 0 && len(bt.SymbolIDs) == 0 {
 		return nil, fmt.Errorf("target %q not found in index (run 'cos sync' first)", target)
 	}
-	impact := cg.BlastRadius(fileID, depth)
-	if impact == nil {
-		impact = []graph.ImpactNode{}
+	if bt.FileID != 0 {
+		impact := cg.BlastRadius(bt.FileID, depth)
+		if impact == nil {
+			impact = []graph.ImpactNode{}
+		}
+		if jsonOut {
+			b, err := json.MarshalIndent(impact, "", "  ")
+			if err != nil {
+				return nil, err
+			}
+			fmt.Println(string(b))
+			return impact, nil
+		}
+		fmt.Printf("Blast radius for %s (depth %d)\n", bt.FilePath, depth)
+		printImpactSections(impact, printSection)
+		return impact, nil
 	}
 
+	syms, files, fallback := blastSymbolOrFallback(cg, bt, depth)
+	if len(files) == 0 {
+		files = []graph.ImpactNode{}
+	}
+	if len(syms) == 0 {
+		syms = []graph.SymbolImpactNode{}
+	}
 	if jsonOut {
-		b, err := json.MarshalIndent(impact, "", "  ")
+		var payload any = syms
+		if fallback {
+			payload = files
+		}
+		b, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			return nil, err
 		}
 		fmt.Println(string(b))
-		return impact, nil
+		return files, nil
 	}
 
-	fmt.Printf("Blast radius for %s (depth %d)\n", resolvedPath, depth)
+	fmt.Printf("Blast radius for %s (symbol, depth %d)\n", bt.Label, depth)
+	if len(bt.SymbolIDs) == 1 {
+		s := cg.SymbolsByID[bt.SymbolIDs[0]]
+		fmt.Printf("Defined at %s:%d\n", bt.FilePath, s.StartLine)
+	}
+	if fallback {
+		fmt.Println("(no resolved call-edge callers; showing file-level dependents)")
+		printImpactSections(files, printSection)
+		return files, nil
+	}
+	printSymbolSections(syms, printSymbolSection)
+	return files, nil
+}
+
+// blastSymbolOrFallback computes symbol-level callers, or falls back to file-level
+// dependents when no call edges resolve to/from the target symbols (e.g. struct types).
+func blastSymbolOrFallback(cg *graph.CodeGraph, bt graph.BlastTarget, depth int) (syms []graph.SymbolImpactNode, files []graph.ImpactNode, fallback bool) {
+	syms = cg.SymbolBlastRadius(bt.SymbolIDs, depth)
+	if len(syms) == 0 {
+		files = cg.FileBlastRadiusMulti(bt.SourceFileIDs(cg), depth)
+		fallback = true
+		return syms, files, true
+	}
+	files = graph.RollupSymbolFiles(syms)
+	return syms, files, false
+}
+
+func printImpactSections(nodes []graph.ImpactNode, printFn func(string, []graph.ImpactNode)) {
 	var direct, transitive, tests []graph.ImpactNode
-	for _, n := range impact {
+	for _, n := range nodes {
 		if n.IsTest {
 			tests = append(tests, n)
 		}
@@ -85,10 +140,43 @@ func RunBlastRadius(ctx context.Context, repo, target string, depth int, jsonOut
 			transitive = append(transitive, n)
 		}
 	}
-	printSection("Direct callers (depth 1)", direct)
-	printSection("Transitive (depth 2+)", transitive)
-	printSection("Related tests", tests)
-	return impact, nil
+	printFn("Direct callers (depth 1)", direct)
+	printFn("Transitive (depth 2+)", transitive)
+	printFn("Related tests", tests)
+}
+
+func printSymbolSections(nodes []graph.SymbolImpactNode, printFn func(string, []graph.SymbolImpactNode)) {
+	var direct, transitive, tests []graph.SymbolImpactNode
+	for _, n := range nodes {
+		if n.IsTest {
+			tests = append(tests, n)
+		}
+		if n.Depth == 1 {
+			direct = append(direct, n)
+		} else {
+			transitive = append(transitive, n)
+		}
+	}
+	printFn("Direct callers (depth 1)", direct)
+	printFn("Transitive (depth 2+)", transitive)
+	printFn("Related tests", tests)
+}
+
+func printSymbolSection(title string, nodes []graph.SymbolImpactNode) {
+	fmt.Printf("\n%s:\n", title)
+	if len(nodes) == 0 {
+		fmt.Println("  (none)")
+		return
+	}
+	var rows [][]string
+	for _, n := range nodes {
+		name := n.QualifiedName
+		if name == "" {
+			name = n.Name
+		}
+		rows = append(rows, []string{fmt.Sprintf("%d", n.Depth), fmt.Sprintf("%s:%d", n.Path, n.Line), name})
+	}
+	fmt.Println(ui.RenderTable([]string{"Depth", "Location", "Caller"}, rows, 80))
 }
 
 func printSection(title string, nodes []graph.ImpactNode) {
@@ -132,8 +220,21 @@ func resolveTargetFile(cg *graph.CodeGraph, target string) (int64, string) {
 	return 0, ""
 }
 
+var rebuildDBMu sync.Mutex
+
 func openDB(repo string) (*store.DB, error) {
-	return store.Open(filepath.Join(repo, ".cos", "index.db"))
+	cosDir := filepath.Join(repo, ".cos")
+	dbPath := filepath.Join(cosDir, "index.db")
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		if info, cerr := os.Stat(cosDir); cerr == nil && info.IsDir() {
+			rebuildDBMu.Lock()
+			if _, stillMissing := os.Stat(dbPath); os.IsNotExist(stillMissing) {
+				_ = InitRepoWithOptions(context.Background(), repo, InitOptions{Force: true, NoRules: true, Out: io.Discard})
+			}
+			rebuildDBMu.Unlock()
+		}
+	}
+	return store.Open(dbPath)
 }
 
 func currentBranchOrCreate(ctx context.Context, db *store.DB) (store.Branch, error) {

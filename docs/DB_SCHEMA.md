@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS edges (
     src_file_id   INTEGER REFERENCES files(id) ON DELETE CASCADE,
     dst_file_id   INTEGER REFERENCES files(id) ON DELETE CASCADE,
     src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
-    dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+    dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
     edge_kind     TEXT NOT NULL,               -- imports|calls|implements|embeds|tests
     dst_raw_name  TEXT NOT NULL DEFAULT ''     -- unresolved external import name if any
 );

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/store"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // initTestRepo scaffolds .cos and indexes the repo without importing cli.
@@ -138,15 +138,17 @@ func TestMCPServerInitializeAndListTools(t *testing.T) {
 	wantNames := map[string]bool{
 		"cos_context": false, "cos_blast_radius": false, "cos_why": false,
 		"cos_search": false, "cos_verify_patch": false, "cos_save_decision": false,
-		"cos_status": false, "cos_wiki": false,
+		"cos_status": false, "cos_wiki": false, "cos_save_wiki_summary": false,
+		"cos_save_wiki_page": false, "cos_handoff": false,
 	}
 	wantReadOnly := map[string]bool{
 		"cos_context": true, "cos_blast_radius": true, "cos_why": true,
 		"cos_search": true, "cos_verify_patch": true, "cos_save_decision": false,
-		"cos_status": true, "cos_wiki": true,
+		"cos_status": true, "cos_wiki": true, "cos_save_wiki_summary": false,
+		"cos_save_wiki_page": false, "cos_handoff": false,
 	}
-	if len(lt.Tools) != 8 {
-		t.Fatalf("got %d tools, want 8", len(lt.Tools))
+	if len(lt.Tools) != 11 {
+		t.Fatalf("got %d tools, want 11", len(lt.Tools))
 	}
 	for _, tool := range lt.Tools {
 		_, ok := wantNames[tool.Name]
@@ -301,6 +303,43 @@ func TestMCPServerTools(t *testing.T) {
 	badWiki := callTool(t, session, "cos_wiki", map[string]any{"page": "../config.toml"})
 	if !badWiki.IsError {
 		t.Fatalf("expected path traversal rejection from cos_wiki")
+	}
+
+	// cos_save_wiki_summary + cos_wiki returns the AI summary (and rejects traversal).
+	swRes := callTool(t, session, "cos_save_wiki_summary", map[string]any{
+		"module":  "types",
+		"summary": "Shared domain types including the User struct used by service.go.",
+	})
+	if swRes.IsError || !strings.Contains(resultText(swRes), ".cos/wiki/summaries/") {
+		t.Fatalf("cos_save_wiki_summary failed: err=%v text=%s", swRes.IsError, resultText(swRes))
+	}
+	modWiki := callTool(t, session, "cos_wiki", map[string]any{"page": "modules/types.md"})
+	if modWiki.IsError || !strings.Contains(resultText(modWiki), "Shared domain types") {
+		t.Fatalf("cos_wiki modules/types.md missing AI summary: err=%v text=%s", modWiki.IsError, resultText(modWiki))
+	}
+	badSum := callTool(t, session, "cos_save_wiki_summary", map[string]any{"module": "../evil", "summary": "nope"})
+	if !badSum.IsError {
+		t.Fatalf("expected traversal rejection from cos_save_wiki_summary")
+	}
+
+	// One-time bootstrap notice appears on README before architecture.md is saved, and disappears after.
+	if !strings.Contains(resultText(wRes), "One-Time LLM Wiki Bootstrap Needed") {
+		t.Fatalf("expected bootstrap notice on initial README.md:\n%s", resultText(wRes))
+	}
+	pgRes := callTool(t, session, "cos_save_wiki_page", map[string]any{
+		"page":    "architecture.md",
+		"content": "# Architecture Overview\n\nSimple Go service backed by shared types package.",
+	})
+	if pgRes.IsError || !strings.Contains(resultText(pgRes), ".cos/wiki/architecture.md") {
+		t.Fatalf("cos_save_wiki_page failed: err=%v text=%s", pgRes.IsError, resultText(pgRes))
+	}
+	wRes2 := callTool(t, session, "cos_wiki", map[string]any{})
+	if wRes2.IsError || strings.Contains(resultText(wRes2), "One-Time LLM Wiki Bootstrap Needed") {
+		t.Fatalf("expected bootstrap notice cleared after architecture.md saved:\n%s", resultText(wRes2))
+	}
+	badPg := callTool(t, session, "cos_save_wiki_page", map[string]any{"page": "../evil.md", "content": "nope"})
+	if !badPg.IsError {
+		t.Fatalf("expected traversal rejection from cos_save_wiki_page")
 	}
 }
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/pratapP3453S/contextos/internal/config"
@@ -58,26 +59,48 @@ func runSync(ctx context.Context, repo string, watch bool) error {
 	if err != nil {
 		return err
 	}
+	memSynced := 0
+	if n, err := memory.SyncDir(ctx, db, cosDir); err == nil {
+		memSynced = n
+		if n > 0 {
+			fmt.Printf("Memory notes synced: %d\n", n)
+		}
+	}
+
+	_, wikiExists := os.Stat(filepath.Join(repo, ".cos", "wiki", "README.md"))
+	nothingChanged := stats.Parsed == 0 && stats.Deleted == 0 && memSynced == 0 && wikiExists == nil
+
+	// Always resolve edges (cheap no-op when nothing is unresolved) so a previously
+	// interrupted sync cannot leave unresolved call edges stranded forever.
 	if _, err := db.ResolveEdges(ctx, branch.ID); err != nil {
 		return err
 	}
-	if n, err := memory.SyncDir(ctx, db, cosDir); err == nil && n > 0 {
-		fmt.Printf("Memory notes synced: %d\n", n)
+	if !nothingChanged {
+		if ws, err := wiki.SyncWiki(ctx, db, repo, branch.ID); err == nil {
+			fmt.Printf("Wiki synced: modules=%d generated=%d skipped=%d imported_docs=%d\n", ws.Modules, ws.Generated, ws.Skipped, ws.ImportedDocs)
+		}
+		fmt.Println(stats.String())
+		if dirty, derr := gitChangedFiles(ctx, repo); derr == nil && len(dirty) > 0 {
+			EnqueueAutoWikiEnrich(repo, dirty, "")
+		}
+	} else {
+		fmt.Printf("Already synced — no file changes detected (%d skipped).\n", stats.Skipped)
 	}
-	if ws, err := wiki.SyncWiki(ctx, db, repo, branch.ID); err == nil {
-		fmt.Printf("Wiki synced: modules=%d generated=%d skipped=%d imported_docs=%d\n", ws.Modules, ws.Generated, ws.Skipped, ws.ImportedDocs)
-	}
-	fmt.Println(stats.String())
+	_, _ = wiki.UpdateNow(ctx, db, repo)
 
-	if watch {
-		fmt.Println("Watching for changes... (press Ctrl+C to stop)")
-		onUpdate := func() {
-			_, _ = db.ResolveEdges(ctx, branch.ID)
-			_, _ = wiki.SyncWiki(ctx, db, repo, branch.ID)
-		}
-		if err := parser.WatchRepo(ctx, db, repo, branch.ID, cfg, onUpdate); err != nil && ctx.Err() == nil {
-			return err
-		}
+	if !watch {
+		_ = db.Close()
+		return nil
+	}
+
+	fmt.Println("Watching for changes... (press Ctrl+C to stop)")
+	onUpdate := func() {
+		_, _ = db.ResolveEdges(ctx, branch.ID)
+		_, _ = wiki.SyncWiki(ctx, db, repo, branch.ID)
+		_, _ = wiki.UpdateNow(ctx, db, repo)
+	}
+	if err := parser.WatchRepo(ctx, db, repo, branch.ID, cfg, onUpdate); err != nil && ctx.Err() == nil {
+		return err
 	}
 	return nil
 }

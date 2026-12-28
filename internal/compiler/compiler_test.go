@@ -118,4 +118,16 @@ func TestBuildContextIntegration(t *testing.T) {
 	if res.BaselineTokens <= 0 {
 		t.Fatalf("baseline tokens = %d", res.BaselineTokens)
 	}
+	if res.TouchedFiles <= 0 {
+		t.Fatalf("expected TouchedFiles > 0, got %d", res.TouchedFiles)
+	}
+	if res.RepoBaselineTokens < res.BaselineTokens {
+		t.Fatalf("repo baseline %d < touched baseline %d", res.RepoBaselineTokens, res.BaselineTokens)
+	}
+	if got := FormatSavings(8000, 48000, 5, 83.3); !strings.Contains(got, "48.0k est.") || !strings.Contains(got, "5 core") || !strings.Contains(got, "83% smaller") {
+		t.Fatalf("unexpected FormatSavings output: %q", got)
+	}
+	if got := FormatSavings(500, 400, 2, 0); strings.Contains(got, "smaller") {
+		t.Fatalf("expected no fake savings when used >= baseline: %q", got)
+	}
 }

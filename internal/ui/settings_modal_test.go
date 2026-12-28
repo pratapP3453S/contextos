@@ -14,17 +14,26 @@ func TestSettingsModalSectionsValidationAndResize(t *testing.T) {
 	sm := NewSettingsModal(cfg, StatusBarInfo{Repo: "demo", Branch: "main", Languages: "go", Files: 5}, nil, "auto")
 	sm.History = []HistorySummary{{ID: "c1", Title: "Add rate limit", Messages: 4, Tokens: 1200}}
 
-	// Render cleanly across compact, normal, and wide widths.
+	// Render cleanly across compact, normal, and wide widths without nested outer borders.
 	for _, w := range []int{60, 90, 130} {
 		out := sm.Render(w, "plain")
 		if !strings.Contains(out, "Settings") || !strings.Contains(out, "General") {
 			t.Fatalf("missing content at width %d:\n%s", w, out)
 		}
+		if strings.Contains(out, "╭") {
+			t.Fatalf("unexpected nested border at width %d:\n%s", w, out)
+		}
 	}
 
-	// Move to Verify & Limits (index 4), edit max_reverify with invalid 9 -> rejected, then valid 3 -> accepted.
+	// Pressing Enter on left sidebar moves focus right instead of silently editing.
 	sm.Section = 4
-	sm.FocusRight = true
+	sm.FocusRight = false
+	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !sm.FocusRight || sm.Editing {
+		t.Fatalf("expected focus right without editing, got focusRight=%v editing=%v", sm.FocusRight, sm.Editing)
+	}
+
+	// Move to Verify & Limits (index 4), edit max_reverify with invalid 9 -> rejected, then valid 3 -> auto-saves.
 	sm.FieldIdx = 1
 	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if !sm.Editing {
@@ -36,7 +45,9 @@ func TestSettingsModalSectionsValidationAndResize(t *testing.T) {
 		t.Fatalf("expected validation error for max_reverify=9, got err=%q editing=%v", sm.ErrMsg, sm.Editing)
 	}
 	sm.EditBuf = "3"
-	sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if act := sm.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter}); act != "save" {
+		t.Fatalf("expected immediate save action, got %q", act)
+	}
 	if sm.Editing || sm.Cfg.MaxReverify != 3 {
 		t.Fatalf("expected max_reverify=3, got %d err=%q", sm.Cfg.MaxReverify, sm.ErrMsg)
 	}

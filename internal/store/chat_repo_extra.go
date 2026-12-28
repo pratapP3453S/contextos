@@ -24,6 +24,190 @@ type TreeNode struct {
 	Children []*TreeNode `json:"children,omitempty"`
 }
 
+// LoadMessagesUpTo returns messages in convID up to and including upToMsgID.
+// When upToMsgID points to a user message, its paired assistant reply (seq+1)
+// is also included so a branched sub-chat inherits the full Q&A turn.
+func (d *DB) loadMessagesUpTo(ctx context.Context, convID, upToMsgID string) ([]Message, error) {
+	if upToMsgID == "" {
+		return d.ListMessages(ctx, convID)
+	}
+	var seq int
+	var role string
+	err := d.SQL.QueryRowContext(ctx,
+		`SELECT seq, role FROM messages WHERE id = ? AND conversation_id = ?`, upToMsgID, convID).Scan(&seq, &role)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return d.ListMessages(ctx, convID)
+		}
+		return nil, err
+	}
+	cutoff := seq
+	if role == "user" {
+		cutoff = seq + 1
+	}
+	rows, err := d.SQL.QueryContext(ctx,
+		`SELECT id, conversation_id, parent_message_id, seq, role, content, reasoning_summary, model, status, error_message, in_tokens, out_tokens, latency_ms, created_at
+		 FROM messages WHERE conversation_id = ? AND seq <= ? ORDER BY seq ASC`, convID, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// LoadMessagesWithInheritance returns chronological messages for convID,
+// prepending ancestor conversation context up to each branch's parent_message_id
+// (supporting arbitrarily nested sub-chats with cycle guard and depth cap 32).
+func (d *DB) LoadMessagesWithInheritance(ctx context.Context, convID string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	type segment struct {
+		convID    string
+		upToMsgID string
+	}
+	var chain []segment
+	visited := map[string]bool{}
+	curID := convID
+	childUpTo := ""
+	for curID != "" && len(visited) < 32 {
+		if visited[curID] {
+			break
+		}
+		visited[curID] = true
+		chain = append(chain, segment{convID: curID, upToMsgID: childUpTo})
+		c, err := d.GetConversation(ctx, curID)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				break
+			}
+			return nil, err
+		}
+		curID = c.ParentConvID
+		childUpTo = c.ParentMessageID
+	}
+	var out []Message
+	for i := len(chain) - 1; i >= 0; i-- {
+		seg := chain[i]
+		msgs, err := d.loadMessagesUpTo(ctx, seg.convID, seg.upToMsgID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, msgs...)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// MessageInfo holds metadata for a prompt turn and its linked sub-chats.
+type MessageInfo struct {
+	UserMsgID string
+	ConvID    string
+	Seq       int
+	Model     string
+	Status    string
+	InTokens  int
+	OutTokens int
+	LatencyMs int64
+	CreatedAt int64
+	SubChats  int
+}
+
+// GetMessageInfo returns turn metadata for a user message plus its paired
+// assistant reply (if present) and count of sub-chats branched from it.
+func (d *DB) GetMessageInfo(ctx context.Context, userMsgID string) (MessageInfo, error) {
+	var info MessageInfo
+	err := d.SQL.QueryRowContext(ctx,
+		`SELECT id, conversation_id, seq, COALESCE(model, ''), status, in_tokens, out_tokens, latency_ms, created_at
+		 FROM messages WHERE id = ?`, userMsgID).
+		Scan(&info.UserMsgID, &info.ConvID, &info.Seq, &info.Model, &info.Status, &info.InTokens, &info.OutTokens, &info.LatencyMs, &info.CreatedAt)
+	if err != nil {
+		return info, err
+	}
+	var aModel, aStatus string
+	var aIn, aOut int
+	var aLat int64
+	if aerr := d.SQL.QueryRowContext(ctx,
+		`SELECT COALESCE(model, ''), status, in_tokens, out_tokens, latency_ms
+		 FROM messages WHERE conversation_id = ? AND seq = ? AND role = 'assistant'`, info.ConvID, info.Seq+1).
+		Scan(&aModel, &aStatus, &aIn, &aOut, &aLat); aerr == nil {
+		if aModel != "" {
+			info.Model = aModel
+		}
+		info.Status = aStatus
+		info.InTokens += aIn
+		info.OutTokens += aOut
+		info.LatencyMs = aLat
+	}
+	_ = d.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversations WHERE parent_message_id = ?`, userMsgID).Scan(&info.SubChats)
+	return info, nil
+}
+
+// DeleteTurn deletes a user message and its paired assistant reply (if any),
+// cleans messages_fts, and decrements conversation token totals atomically.
+func (d *DB) DeleteTurn(ctx context.Context, convID, userMsgID string) error {
+	return d.WithTx(ctx, func(tx *sql.Tx) error {
+		var seq, uIn, uOut int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT seq, in_tokens, out_tokens FROM messages WHERE id = ? AND conversation_id = ?`, userMsgID, convID).
+			Scan(&seq, &uIn, &uOut); err != nil {
+			return err
+		}
+		ids := []string{userMsgID}
+		totalIn, totalOut := uIn, uOut
+		var aID string
+		var aIn, aOut int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT id, in_tokens, out_tokens FROM messages WHERE conversation_id = ? AND seq = ? AND role = 'assistant'`, convID, seq+1).
+			Scan(&aID, &aIn, &aOut); err == nil && aID != "" {
+			ids = append(ids, aID)
+			totalIn += aIn
+			totalOut += aOut
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM messages_fts WHERE message_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, id); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx,
+			`UPDATE conversations SET total_in_tokens = MAX(0, total_in_tokens - ?), total_out_tokens = MAX(0, total_out_tokens - ?) WHERE id = ?`,
+			totalIn, totalOut, convID)
+		return err
+	})
+}
+
+// ListUserMessageIDs returns user message IDs for a conversation in seq order.
+func (d *DB) ListUserMessageIDs(ctx context.Context, convID string) ([]string, error) {
+	rows, err := d.SQL.QueryContext(ctx,
+		`SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY seq ASC`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // CreateSubConversation creates a child conversation anchored to a parent message.
 func (d *DB) CreateSubConversation(ctx context.Context, parentConvID, parentMsgID, anchorExcerpt, title, branchID, provider, model string) (string, error) {
 	c := Conversation{

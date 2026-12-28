@@ -24,6 +24,13 @@ type EngineEvent struct {
 	At        time.Time
 }
 
+// ContextFileEntry records one real file read/packed for the live right sidebar.
+type ContextFileEntry struct {
+	Path   string
+	Mode   string // full | sig | doc
+	Tokens int
+}
+
 // EngineDrawer stores real pipeline events and toggles between a collapsed
 // 1-line live ticker and the full expandable engine/reasoning drawer (Ctrl+O).
 type EngineDrawer struct {
@@ -33,6 +40,8 @@ type EngineDrawer struct {
 	ReasoningSummary string
 	Output           string
 	Events           []EngineEvent
+	Files            []ContextFileEntry
+	TotalFiles       int
 	MaxEvents        int
 	MaxBytes         int
 	byteUsed         int
@@ -49,6 +58,8 @@ func NewEngineDrawer() *EngineDrawer {
 // Reset clears events for a new turn while preserving Expanded preference.
 func (d *EngineDrawer) Reset() {
 	d.Events = nil
+	d.Files = nil
+	d.TotalFiles = 0
 	d.byteUsed = 0
 	d.Output = ""
 	d.Summary = ""
@@ -58,6 +69,28 @@ func (d *EngineDrawer) Reset() {
 
 // Emit appends a real event, enforcing MaxEvents and MaxBytes caps.
 func (d *EngineDrawer) Emit(e EngineEvent) {
+	if e.Stage == "files" {
+		var parsed []ContextFileEntry
+		for _, ln := range strings.Split(e.Detail, "\n") {
+			parts := strings.SplitN(strings.TrimSpace(ln), "|", 3)
+			if len(parts) < 2 || parts[0] == "" {
+				continue
+			}
+			tok := 0
+			if len(parts) == 3 {
+				fmt.Sscanf(parts[2], "%d", &tok)
+			}
+			parsed = append(parsed, ContextFileEntry{Path: parts[0], Mode: parts[1], Tokens: tok})
+		}
+		if len(parsed) > 0 {
+			d.Files = parsed
+			d.TotalFiles = e.Tokens
+			if d.TotalFiles < len(parsed) {
+				d.TotalFiles = len(parsed)
+			}
+		}
+		return
+	}
 	if d.MaxEvents <= 0 {
 		d.MaxEvents = MaxDrawerEvents
 	}
@@ -118,14 +151,23 @@ func (d *EngineDrawer) Render(width int, theme string) string {
 			return muted.Render(truncate(line, width))
 		}
 		if d.Summary != "" {
-			hint := "ctrl+o expand"
+			hint := "ctrl+o details"
 			if width < 60 {
 				hint = "ctrl+o"
 			}
-			return muted.Render(truncate("▸ "+d.Summary+" · "+hint, width))
+			line := " ▸ " + d.Summary + "  ·  " + hint
+			return muted.Render(truncate(line, width))
 		}
 		if d.Output != "" {
-			return muted.Render(truncate("▸ "+d.Output+" · ctrl+o expand", width))
+			clean := d.Output
+			for _, pfx := range []string{"impl · ", "search · ", "pack · ", "verify · ", "wiki · ", "plan · ", "review · ", "enhance · "} {
+				if strings.HasPrefix(strings.ToLower(clean), pfx) {
+					clean = strings.TrimSpace(clean[len(pfx):])
+					break
+				}
+			}
+			line := " ▸ " + clean + "  ·  ctrl+o details"
+			return muted.Render(truncate(line, width))
 		}
 		return ""
 	}
@@ -135,55 +177,99 @@ func (d *EngineDrawer) Render(width int, theme string) string {
 	if d.Summary != "" {
 		title += " (" + d.Summary + ")"
 	}
-	header := padRight(truncate(title, width-16), width-16) + "ctrl+o collapse"
-	sb.WriteString(styleFor(pal.Primary, color).Bold(true).Render(truncate(header, width)) + "\n")
+	hint := "(ctrl+o to collapse)"
+	hdrW := maxInt(width-lipglossWidth(hint)-1, 10)
+	headerLeft := truncate(title, hdrW)
+	hdrGap := maxInt(width-lipglossWidth(headerLeft)-lipglossWidth(hint), 1)
+	header := headerLeft + strings.Repeat(" ", hdrGap) + hint
+	sb.WriteString(styleFor(pal.Primary, color).Bold(true).Render(padRight(header, width)) + "\n")
 
 	if len(d.Events) == 0 {
-		sb.WriteString(muted.Render("  (no engine events recorded yet)") + "\n")
+		sb.WriteString(muted.Render(padRight("  (no engine events recorded yet)", width)) + "\n")
 	} else {
+		// Deduplicate by stage keeping the latest event so finished steps never stay spinning.
+		stageOrder := make([]string, 0, len(d.Events))
+		latestByStage := map[string]EngineEvent{}
 		for _, e := range d.Events {
-			icon := "✓"
-			switch e.Status {
-			case "running":
-				icon = "◐"
-			case "warn":
-				icon = "!"
-			case "error":
-				icon = "✗"
+			k := strings.ToLower(strings.TrimSpace(e.Stage))
+			if k == "" {
+				k = e.Label
 			}
-			stage := padRight(truncate(e.Stage, 7), 7)
+			if _, seen := latestByStage[k]; !seen {
+				stageOrder = append(stageOrder, k)
+			}
+			latestByStage[k] = e
+		}
+		for _, k := range stageOrder {
+			e := latestByStage[k]
+			status := e.Status
+			if !d.Active && status == "running" {
+				status = "done"
+			}
+			dotHex := pal.Primary
+			glyph := "●"
+			switch status {
+			case "running":
+				dotHex = "#22e5a0"
+				glyph = StageSpinner(e.Stage, int(time.Now().UnixMilli()/140))
+			case "warn":
+				dotHex = pal.Warning
+			case "error":
+				dotHex = pal.Error
+			}
+			verb := StageVerb(e.Stage, status)
 			text := e.Label
-			if e.Detail != "" {
-				text += " · " + e.Detail
+			if text == "" {
+				text = verb
 			}
 			if e.Tokens > 0 {
 				text += fmt.Sprintf(" · %d tok", e.Tokens)
 			}
 			timing := ""
 			if e.ElapsedMs > 0 {
-				timing = fmt.Sprintf("%.2fs", float64(e.ElapsedMs)/1000.0)
+				timing = fmt.Sprintf(" · %.2fs", float64(e.ElapsedMs)/1000.0)
 			}
-			avail := width - 14 - lipglossWidth(timing)
-			if avail < 12 {
-				avail = 12
+			verbPart := styleFor(pal.Text, color).Bold(true).Render(verb)
+			if !color {
+				verbPart = verb
 			}
-			row := fmt.Sprintf("  %s %s %s", icon, stage, padRight(truncate(text, avail), avail))
-			if timing != "" {
-				row += " " + timing
+			summary := truncate(strings.TrimSpace(text+timing), maxInt(width-lipglossWidth(verb)-6, 10))
+			row := fmt.Sprintf("  %s %s(%s)", styleFor(dotHex, color).Render(glyph), verbPart, summary)
+			if e.Stage == "search" || e.Stage == "pack" || e.Stage == "impl" || e.Stage == "wiki" {
+				row = fmt.Sprintf("  %s %s %s", styleFor(dotHex, color).Render(glyph), verbPart, muted.Render(summary))
 			}
-			sb.WriteString(truncate(row, width) + "\n")
+			sb.WriteString(padRightWidth(row, width) + "\n")
+			if strings.TrimSpace(e.Detail) != "" {
+				sb.WriteString(muted.Render(padRight(truncate("    └ "+e.Detail, width), width)) + "\n")
+			}
+		}
+	}
+
+	if len(d.Files) > 0 {
+		for i, f := range d.Files {
+			if i >= 6 {
+				if d.TotalFiles > i {
+					sb.WriteString(muted.Render(fmt.Sprintf("    └ +%d more packed files", d.TotalFiles-i)) + "\n")
+				}
+				break
+			}
+			short := shortContextFile(f.Path, maxInt(width-22, 16))
+			modeTxt := f.Mode
+			if f.Tokens > 0 {
+				modeTxt += fmt.Sprintf(" · %d tok", f.Tokens)
+			}
+			sb.WriteString(styleFor(pal.Primary, color).Render("  ● ") +
+				styleFor(pal.Text, color).Render(truncate("Read("+short+")", maxInt(width-6, 12))) + "\n")
+			sb.WriteString(muted.Render(truncate("    └ "+modeTxt, width)) + "\n")
 		}
 	}
 
 	if strings.TrimSpace(d.ReasoningSummary) != "" {
-		ruleW := width - 2
-		if ruleW < 10 {
-			ruleW = 10
-		}
+		ruleW := maxInt(width-2, 10)
 		sb.WriteString(muted.Render("  "+strings.Repeat("─", ruleW)) + "\n")
 		sb.WriteString(muted.Render("  Reasoning summary:") + "\n")
 		for _, line := range strings.Split(strings.TrimSpace(d.ReasoningSummary), "\n") {
-			for _, wrapped := range wrapText(strings.TrimSpace(line), width-4) {
+			for _, wrapped := range wrapText(strings.TrimSpace(line), maxInt(width-4, 12)) {
 				sb.WriteString("  " + wrapped + "\n")
 			}
 		}

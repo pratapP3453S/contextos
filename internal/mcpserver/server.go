@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/git"
 	"github.com/pratapP3453S/contextos/internal/graph"
@@ -18,14 +19,13 @@ import (
 	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/wiki"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // ServerVersion is reported to MCP clients.
-const ServerVersion = "0.1.0"
+const ServerVersion = "0.1.7"
 
 // Instructions are sent to MCP clients during initialize.
-const Instructions = "ContextOS (.cos) is active for this repository. Prefer cos_context over reading many files directly, cos_wiki for architecture/module overview, cos_blast_radius before modifying shared code, cos_why before refactoring, cos_status for repo health, and cos_verify_patch on proposed diffs. Record key architecture choices with cos_save_decision."
+const Instructions = "ContextOS (.cos) is active for this repository. Prefer cos_context over blindly searching or reading many files, cos_wiki for architecture/module overview, cos_blast_radius before modifying shared code, cos_why before refactoring, cos_status for repo health, and cos_verify_patch on proposed diffs. Every cos_context result starts with a Project Briefing (wiki index, current state, active decisions) followed by a Code Map (file paths, line ranges, signatures, roles): read the briefing first, open only relevant linked wiki pages via cos_wiki, and use your own file-read tools on just the listed paths/line ranges you need instead of scanning the repo (cos_context omits raw code bodies unless include_code=true). Record key architecture choices with cos_save_decision, save concise plain-English module summaries with cos_save_wiki_summary, and save core LLM Wiki pages (architecture.md, conventions.md, decisions.md, concepts/<name>.md) with cos_save_wiki_page. When cos_wiki or cos_status flags a one-time LLM Wiki bootstrap, run it once so future context calls stay accurate. Before ending a session or pausing mid-task, call cos_handoff with focus, next, blockers and key files so the next session's Project Briefing starts briefed (clear it with clear=true once done). Keep responses concise by default: lead with the direct answer, match requested length (one word, one line, short, summary, or bullet points), and skip filler."
 
 // ErrNotInitialized is returned when .cos/index.db is missing.
 var ErrNotInitialized = errors.New("ContextOS is not initialized in this repo. Run 'cos init' first.")
@@ -74,10 +74,15 @@ func NewServer(repoRoot string) (*mcp.Server, func() error, error) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if e.db != nil {
+			// MCP session end: refresh handoff state locally (0 AI tokens) before closing.
+			_, _ = wiki.UpdateNow(context.Background(), e.db, e.repoRoot)
 			err := e.db.Close()
 			e.db = nil
 			e.ready = false
 			return err
+		}
+		if _, err := os.Stat(filepath.Join(e.cosDir, "index.db")); err == nil {
+			_, _ = wiki.UpdateNow(context.Background(), nil, e.repoRoot)
 		}
 		return nil
 	}

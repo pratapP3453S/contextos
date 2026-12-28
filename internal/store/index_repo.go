@@ -118,7 +118,12 @@ func (d *DB) ReplaceParsedFile(ctx context.Context, branchID string, pf ParsedFi
 			}
 		}
 
-		// Remove old FTS rows then old symbols/edges.
+		// Remove old FTS rows then old symbols/edges. Detach incoming symbol links
+		// from unchanged callers first so FK cascades never delete their call edges;
+		// ResolveEdges re-links them to the new symbol IDs afterwards.
+		if _, err := tx.ExecContext(ctx, `UPDATE edges SET dst_symbol_id = NULL WHERE dst_symbol_id IN (SELECT id FROM symbols WHERE file_id = ?)`, fileID); err != nil {
+			return err
+		}
 		if err := deleteSymbolsFTSForFile(ctx, tx, fileID); err != nil {
 			return err
 		}
@@ -221,6 +226,10 @@ func (d *DB) DeleteMissingFiles(ctx context.Context, branchID string, keepPaths 
 		}
 		rows.Close()
 		for _, v := range victims {
+			// Keep unchanged callers' outgoing edges as unresolved if the target returns.
+			if _, err := tx.ExecContext(ctx, `UPDATE edges SET dst_symbol_id = NULL, dst_file_id = NULL WHERE dst_file_id = ?`, v.id); err != nil {
+				return err
+			}
 			if err := deleteSymbolsFTSForFile(ctx, tx, v.id); err != nil {
 				return err
 			}
@@ -270,8 +279,14 @@ func sanitizeFTSTokens(query string) string {
 	return strings.Join(parts, " OR ")
 }
 
-// SearchSymbolsFTS searches symbols_fts ordered by bm25.
+// SearchSymbolsFTS searches symbols_fts ordered by bm25 across all branches.
 func (d *DB) SearchSymbolsFTS(ctx context.Context, query string, limit int) ([]SymbolSearchHit, error) {
+	return d.SearchSymbolsFTSOnBranch(ctx, "", query, limit)
+}
+
+// SearchSymbolsFTSOnBranch searches symbols_fts scoped to branchID when non-empty,
+// preventing stale symbols from other branches leaking into anchors and search.
+func (d *DB) SearchSymbolsFTSOnBranch(ctx context.Context, branchID, query string, limit int) ([]SymbolSearchHit, error) {
 	match := sanitizeFTSTokens(query)
 	if match == "" {
 		return nil, nil
@@ -279,11 +294,18 @@ func (d *DB) SearchSymbolsFTS(ctx context.Context, query string, limit int) ([]S
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := d.SQL.QueryContext(ctx,
-		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line, bm25(symbols_fts) AS score
+	q := `SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line, bm25(symbols_fts) AS score
 		 FROM symbols_fts JOIN symbols s ON s.id = CAST(symbols_fts.symbol_id AS INTEGER)
 		 JOIN files f ON f.id = s.file_id
-		 WHERE symbols_fts MATCH ? ORDER BY score LIMIT ?`, match, limit)
+		 WHERE symbols_fts MATCH ?`
+	args := []any{match}
+	if branchID != "" {
+		q += ` AND f.branch_id = ?`
+		args = append(args, branchID)
+	}
+	q += ` ORDER BY score LIMIT ?`
+	args = append(args, limit)
+	rows, err := d.SQL.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

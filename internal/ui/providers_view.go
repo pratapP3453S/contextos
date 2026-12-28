@@ -106,30 +106,23 @@ func (f *ProviderFormState) cycleProvider(delta int) {
 	}
 }
 
-// RenderProvidersView renders the saved AI provider profiles in a clean
-// bordered list that reflows cleanly at 50/80/120 cols.
+// RenderProvidersView renders the saved AI provider profiles (framed by RenderModalOverlay).
 func RenderProvidersView(profiles []config.ProviderProfile, selected int, width int, theme string) string {
 	w := LayoutWidth(width)
 	if w < 44 {
 		w = 44
 	}
-	inner := w - 4
 	pal := PaletteFor(theme)
 	color := ShouldUseColor(theme)
-	border := styleFor(pal.Border, color)
+	rule := styleFor(pal.Border, color)
 	muted := styleFor(pal.Muted, color)
-
-	title := "AI Providers & Keys"
-	topFill := w - 4 - lipglossWidth(title)
-	if topFill < 0 {
-		topFill = 0
-	}
+	active := styleFor(pal.Primary, color).Bold(true)
 
 	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", topFill)+"╮") + "\n")
+	sb.WriteString(active.Render("AI Providers & Keys") + "\n")
+	sb.WriteString(rule.Render(strings.Repeat("─", minInt(w, 60))) + "\n")
 	if len(profiles) == 0 {
-		empty := padRight(truncate("  (no providers saved — press [a] to add)", inner), inner)
-		sb.WriteString(border.Render("│ ") + muted.Render(empty) + border.Render(" │") + "\n")
+		sb.WriteString(muted.Render("  (no providers saved — press [a] to add)") + "\n")
 	} else {
 		for i, p := range profiles {
 			mark := "  "
@@ -144,57 +137,55 @@ func RenderProvidersView(profiles []config.ProviderProfile, selected int, width 
 			if p.KeySource == "env" && p.EnvVar != "" {
 				hint = "$" + p.EnvVar
 			}
-			line1 := fmt.Sprintf("%s%s%s  %s / %s  %s", mark, p.Name, def, p.Provider, p.Model, hint)
-			line1 = padRight(truncate(line1, inner), inner)
+			line1 := truncate(fmt.Sprintf("%s%s%s  %s / %s  %s", mark, p.Name, def, p.Provider, p.Model, hint), w)
 			if i == selected {
-				line1 = styleFor(pal.Primary, color).Bold(true).Render(line1)
+				line1 = active.Render(line1)
 			}
-			sb.WriteString(border.Render("│ ") + line1 + border.Render(" │") + "\n")
+			sb.WriteString(line1 + "\n")
 
 			roles := strings.Join(p.Roles, ", ")
 			if roles == "" {
 				roles = "default"
 			}
-			line2 := fmt.Sprintf("    [%s]  %s", roles, p.KeySource)
-			line2 = padRight(truncate(line2, inner), inner)
-			sb.WriteString(border.Render("│ ") + muted.Render(line2) + border.Render(" │") + "\n")
+			line2 := truncate(fmt.Sprintf("    [%s]  %s", roles, p.KeySource), w)
+			sb.WriteString(muted.Render(line2) + "\n")
 		}
 	}
-	sb.WriteString(border.Render("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
 	footer := "[a] add · [e] edit · [d] default · [r] roles · [t] test · [x] delete · [esc] back"
-	sb.WriteString(muted.Render(truncate(footer, w)))
+	sb.WriteString("\n" + muted.Render(truncate(footer, w)))
 	return sb.String()
 }
 
-// RenderProviderForm renders the inline add/edit provider dialog.
+// RenderProviderForm renders the inline add/edit provider dialog (framed by RenderModalOverlay).
 func RenderProviderForm(f *ProviderFormState, width int, theme string) string {
 	w := LayoutWidth(width)
 	if w < 44 {
 		w = 44
 	}
-	inner := w - 4
 	pal := PaletteFor(theme)
 	color := ShouldUseColor(theme)
-	border := styleFor(pal.Border, color)
+	rule := styleFor(pal.Border, color)
 	muted := styleFor(pal.Muted, color)
+	active := styleFor(pal.Primary, color).Bold(true)
 
 	title := "Add AI Provider"
 	if f.EditingName != "" {
 		title = "Edit AI Provider: " + f.EditingName
 	}
-	title = truncate(title, inner)
-	topFill := w - 4 - lipglossWidth(title)
-	if topFill < 0 {
-		topFill = 0
-	}
 
+	cursor := func(field int, val string) string {
+		if f.Field == field {
+			return val + "▏"
+		}
+		return val
+	}
 	secretDisplay := strings.Repeat("•", len([]rune(f.Secret)))
 	if secretDisplay == "" && f.EditingName != "" {
 		secretDisplay = "(leave blank to keep existing)"
 	}
-	keyLabel := "API key:    " + secretDisplay
+	keyLabel := "API key:    " + cursor(4, secretDisplay)
 	if f.KeySource == "env" {
-		keyLabel = "Env var:    " + f.EnvVar
+		keyLabel = "Env var:    " + cursor(4, f.EnvVar)
 	}
 
 	var roleParts []string
@@ -212,33 +203,32 @@ func RenderProviderForm(f *ProviderFormState, width int, theme string) string {
 		provLabel += " (free tier available)"
 	}
 	rows := []string{
-		"Name:       " + f.Name,
+		"Name:       " + cursor(0, f.Name),
 		"Provider:   < " + provLabel + " >",
-		"Model:      " + f.Model,
+		"Model:      " + cursor(2, f.Model),
 		"Key source: < " + f.KeySource + " >",
 		keyLabel,
 		"Roles:      " + strings.Join(roleParts, " "),
 	}
 
 	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", topFill)+"╮") + "\n")
+	sb.WriteString(active.Render(truncate(title, w)) + "\n")
+	sb.WriteString(rule.Render(strings.Repeat("─", minInt(w, 60))) + "\n")
 	for i, r := range rows {
 		mark := "  "
 		if i == f.Field {
 			mark = "▸ "
 		}
-		line := padRight(truncate(mark+r, inner), inner)
+		line := truncate(mark+r, w)
 		if i == f.Field {
-			line = styleFor(pal.Primary, color).Bold(true).Render(line)
+			line = active.Render(line)
 		}
-		sb.WriteString(border.Render("│ ") + line + border.Render(" │") + "\n")
+		sb.WriteString(line + "\n")
 	}
 	if f.ErrMsg != "" {
-		errLine := padRight(truncate("! "+f.ErrMsg, inner), inner)
-		sb.WriteString(border.Render("│ ") + styleFor(pal.Error, color).Render(errLine) + border.Render(" │") + "\n")
+		sb.WriteString("\n" + styleFor(pal.Error, color).Render(truncate("! "+f.ErrMsg, w)) + "\n")
 	}
-	sb.WriteString(border.Render("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
 	footer := "[↑/↓/tab] field · [←/→] switch · [ctrl+v] paste · [1-5] role · [enter] save · [esc] cancel"
-	sb.WriteString(muted.Render(truncate(footer, w)))
+	sb.WriteString("\n" + muted.Render(truncate(footer, w)))
 	return sb.String()
 }

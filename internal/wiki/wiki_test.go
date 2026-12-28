@@ -10,6 +10,48 @@ import (
 	"github.com/pratapP3453S/contextos/internal/store"
 )
 
+func TestWikiIndexListsNowOnlyWhenPresent(t *testing.T) {
+	repo := t.TempDir()
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(repo, ".cos", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	branchID, err := db.UpsertBranch(ctx, "main", "abc", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ReplaceParsedFile(ctx, branchID, store.ParsedFileRecord{
+		Path: "auth/login.go", Language: "go", ContentHash: "h1",
+		Symbols: []store.ParsedSymbolRecord{{Name: "Login", QualifiedName: "auth.Login", Kind: "function", Signature: "func Login()", BodyHash: "b1", ParentLocalIdx: -1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncWiki(ctx, db, repo, branchID); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(repo, ".cos", "wiki", "index.md")
+	readIdx := func() string {
+		b, err := os.ReadFile(idxPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if strings.Contains(readIdx(), "NOW.md") {
+		t.Fatalf("index.md should not list missing NOW.md")
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cos", "wiki", "NOW.md"), []byte("# Now\n- Goal: ship auth\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	RefreshWikiIndex(repo)
+	if !strings.Contains(readIdx(), "(NOW.md)") || !strings.Contains(readIdx(), "auth/login.go") && !strings.Contains(readIdx(), "modules/auth.md") {
+		t.Fatalf("index.md missing NOW.md link or module link:\n%s", readIdx())
+	}
+}
+
 func TestImportContextDocsAndSyncWikiIncremental(t *testing.T) {
 	repo := t.TempDir()
 	ctx := context.Background()
@@ -72,14 +114,22 @@ func TestImportContextDocsAndSyncWikiIncremental(t *testing.T) {
 		t.Fatalf("expected human wiki doc in memory_fts, hits=%v err=%v", hits, err)
 	}
 
-	// Router README should link to human context/README.md and list architecture.
+	// Router README should link to human context/README.md, Common Commands, Linked Repos, and list architecture.
+	_ = os.WriteFile(filepath.Join(repo, "package.json"), []byte(`{"name":"demo","scripts":{"test":"vitest","build":"tsc"}}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(repo, "frontend", ".cos", "wiki"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "frontend", ".cos", "wiki", "README.md"), []byte("# Frontend Wiki\n"), 0o644)
+	if _, err := SyncWiki(ctx, db, repo, branchID); err != nil {
+		t.Fatal(err)
+	}
 	router, _ := os.ReadFile(filepath.Join(repo, ".cos", "wiki", "README.md"))
 	rs := string(router)
-	if !strings.Contains(rs, "monorepo") || !strings.Contains(rs, "context/README.md") {
-		t.Fatalf("router missing expected links:\n%s", rs)
+	if !strings.Contains(rs, "monorepo") || !strings.Contains(rs, "context/README.md") ||
+		!strings.Contains(rs, "Common Commands") || !strings.Contains(rs, "vitest") ||
+		!strings.Contains(rs, "Linked Repositories") || !strings.Contains(rs, "frontend") {
+		t.Fatalf("router missing expected sections/links:\n%s", rs)
 	}
 
-	// Second run MUST skip all unchanged generated pages!
+	// Next run MUST skip all unchanged generated pages!
 	st2, err := SyncWiki(ctx, db, repo, branchID)
 	if err != nil {
 		t.Fatal(err)

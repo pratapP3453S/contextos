@@ -4,7 +4,7 @@ import "sort"
 
 // ContextCandidate is one item that may be packed into the prompt.
 type ContextCandidate struct {
-	ItemKind      string // file | symbol | memory_note | git_diff
+	ItemKind      string // file | symbol | memory_note | briefing | git_diff
 	FileID        int64
 	SymbolID      int64
 	MemoryID      string

@@ -28,6 +28,130 @@ func (cg *CodeGraph) Dependencies(startFileID int64, maxDepth int) []ImpactNode 
 	return cg.bfs(startFileID, maxDepth, false)
 }
 
+// SymbolImpactNode is a caller symbol reached during symbol-level reverse BFS.
+type SymbolImpactNode struct {
+	SymbolID      int64  `json:"symbol_id"`
+	Name          string `json:"name"`
+	QualifiedName string `json:"qualified_name"`
+	Kind          string `json:"kind"`
+	FileID        int64  `json:"file_id"`
+	Path          string `json:"path"`
+	Line          int    `json:"line"`
+	Depth         int    `json:"depth"`
+	IsTest        bool   `json:"is_test"`
+}
+
+// SymbolBlastRadius returns upstream caller symbols that call any of startSymbolIDs,
+// walking reverse edges on SymbolGraph. Importers that never call the symbol are excluded.
+func (cg *CodeGraph) SymbolBlastRadius(startSymbolIDs []int64, maxDepth int) []SymbolImpactNode {
+	if len(startSymbolIDs) == 0 || maxDepth <= 0 {
+		return nil
+	}
+	type item struct {
+		id    int64
+		depth int
+	}
+	visited := map[int64]bool{}
+	var queue []item
+	for _, id := range startSymbolIDs {
+		if visited[id] || cg.SymbolGraph.Node(id) == nil {
+			continue
+		}
+		visited[id] = true
+		queue = append(queue, item{id: id, depth: 0})
+	}
+	var out []SymbolImpactNode
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		for it := cg.SymbolGraph.To(cur.id); it.Next(); {
+			nid := it.Node().ID()
+			if visited[nid] {
+				continue
+			}
+			visited[nid] = true
+			s, ok := cg.SymbolsByID[nid]
+			if !ok {
+				continue
+			}
+			f := cg.FilesByID[s.FileID]
+			out = append(out, SymbolImpactNode{
+				SymbolID:      nid,
+				Name:          s.Name,
+				QualifiedName: s.QualifiedName,
+				Kind:          s.Kind,
+				FileID:        s.FileID,
+				Path:          f.Path,
+				Line:          s.StartLine,
+				Depth:         cur.depth + 1,
+				IsTest:        IsTestFile(f.Path),
+			})
+			queue = append(queue, item{id: nid, depth: cur.depth + 1})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Depth != out[j].Depth {
+			return out[i].Depth < out[j].Depth
+		}
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		return out[i].SymbolID < out[j].SymbolID
+	})
+	return out
+}
+
+// FileBlastRadiusMulti merges file blast radii from multiple start files at minimum depth,
+// excluding the start files themselves from the result.
+func (cg *CodeGraph) FileBlastRadiusMulti(startFileIDs []int64, maxDepth int) []ImpactNode {
+	best := map[int64]ImpactNode{}
+	for _, fid := range startFileIDs {
+		for _, n := range cg.BlastRadius(fid, maxDepth) {
+			if prev, ok := best[n.FileID]; !ok || n.Depth < prev.Depth {
+				best[n.FileID] = n
+			}
+		}
+	}
+	out := make([]ImpactNode, 0, len(best))
+	for _, n := range best {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Depth != out[j].Depth {
+			return out[i].Depth < out[j].Depth
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
+// RollupSymbolFiles converts symbol impact nodes to affected files at minimum depth.
+func RollupSymbolFiles(nodes []SymbolImpactNode) []ImpactNode {
+	best := map[int64]ImpactNode{}
+	for _, n := range nodes {
+		if prev, ok := best[n.FileID]; !ok || n.Depth < prev.Depth {
+			best[n.FileID] = ImpactNode{FileID: n.FileID, Path: n.Path, Depth: n.Depth, IsTest: n.IsTest}
+		}
+	}
+	out := make([]ImpactNode, 0, len(best))
+	for _, n := range best {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Depth != out[j].Depth {
+			return out[i].Depth < out[j].Depth
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
 func (cg *CodeGraph) bfs(startID int64, maxDepth int, reverse bool) []ImpactNode {
 	if cg.FileGraph.Node(startID) == nil || maxDepth <= 0 {
 		return nil

@@ -3,6 +3,8 @@ package ui
 import (
 	"fmt"
 	"strings"
+
+	"github.com/pratapP3453S/contextos/internal/orchestrator"
 )
 
 // LanePane holds one lane's title, content and status.
@@ -32,28 +34,16 @@ type LanesModel struct {
 	Theme     string
 }
 
-// NewLanesModel builds hunks by aligning Left and Right lane lines.
+// NewLanesModel builds block hunks by LCS-aligning Left and Right lane lines.
 func NewLanesModel(left, right LanePane, theme string) *LanesModel {
-	ll := strings.Split(strings.TrimRight(left.Content, "\n"), "\n")
-	rl := strings.Split(strings.TrimRight(right.Content, "\n"), "\n")
-	max := len(ll)
-	if len(rl) > max {
-		max = len(rl)
-	}
-	hunks := make([]LaneHunk, 0, max)
-	for i := 0; i < max; i++ {
-		var l, r string
-		if i < len(ll) {
-			l = ll[i]
-		}
-		if i < len(rl) {
-			r = rl[i]
-		}
-		conflict := l != r && strings.TrimSpace(l) != "" && strings.TrimSpace(r) != ""
+	blocks := orchestrator.AlignLaneBlocks(left.Content, right.Content)
+	hunks := make([]LaneHunk, 0, len(blocks))
+	for i, b := range blocks {
+		conflict := b.Left != b.Right && strings.TrimSpace(b.Left) != "" && strings.TrimSpace(b.Right) != ""
 		hunks = append(hunks, LaneHunk{
 			Index:    i,
-			Left:     l,
-			Right:    r,
+			Left:     b.Left,
+			Right:    b.Right,
 			Choice:   "auto",
 			Conflict: conflict,
 		})
@@ -81,23 +71,28 @@ func (lm *LanesModel) ApplyChoice(choice string) {
 	lm.Hunks[lm.Focused].Choice = choice
 }
 
+func hunkCenterText(h LaneHunk) string {
+	switch h.Choice {
+	case "left":
+		return h.Left
+	case "right":
+		return h.Right
+	case "skip":
+		return ""
+	default:
+		if strings.TrimSpace(h.Left) == "" && h.Right != "" {
+			return h.Right
+		}
+		return h.Left
+	}
+}
+
 // CenterContent returns the current merged Center Result text.
 func (lm *LanesModel) CenterContent() string {
 	var out []string
 	for _, h := range lm.Hunks {
-		switch h.Choice {
-		case "left":
-			out = append(out, h.Left)
-		case "right":
-			out = append(out, h.Right)
-		case "skip":
-			continue
-		default:
-			if h.Left != "" {
-				out = append(out, h.Left)
-			} else if h.Right != "" {
-				out = append(out, h.Right)
-			}
+		if txt := hunkCenterText(h); txt != "" {
+			out = append(out, txt)
 		}
 	}
 	return strings.Join(out, "\n")
@@ -182,31 +177,52 @@ func (lm *LanesModel) Render(width int) string {
 		}
 		lConn := " » "
 		rConn := " « "
-		centerLine := h.Left
+		centerText := hunkCenterText(h)
 		switch h.Choice {
-		case "left":
-			lConn = " » "
-			rConn = "   "
-			centerLine = h.Left
 		case "right":
 			lConn = "   "
 			rConn = " « "
-			centerLine = h.Right
 		case "skip":
 			lConn = " × "
 			rConn = " × "
-			centerLine = "(skipped)"
+			centerText = "(skipped)"
 		default:
 			if h.Conflict && !color {
-				centerLine = "[!] " + h.Left
-			} else if h.Left == "" {
-				centerLine = h.Right
+				centerText = "[!] " + centerText
 			}
 		}
-		lCell := padRight(truncate(fmt.Sprintf("%s%d %s", mark, i+1, h.Left), colW), colW)
-		cCell := padRight(truncate(fmt.Sprintf("%d %s", i+1, centerLine), colW), colW)
-		rCell := padRight(truncate(fmt.Sprintf("%d %s", i+1, h.Right), colW), colW)
-		sb.WriteString("│" + lCell + "│" + lConn + "│" + cCell + "│" + rConn + "│" + rCell + "│\n")
+		lLines := strings.Split(h.Left, "\n")
+		cLines := strings.Split(centerText, "\n")
+		rLines := strings.Split(h.Right, "\n")
+		rows := len(lLines)
+		if len(cLines) > rows {
+			rows = len(cLines)
+		}
+		if len(rLines) > rows {
+			rows = len(rLines)
+		}
+		lPrefix := fmt.Sprintf("%s%d ", mark, i+1)
+		nPrefix := fmt.Sprintf("%d ", i+1)
+		for r := 0; r < rows; r++ {
+			lt, ct, rt := "", "", ""
+			if r < len(lLines) {
+				lt = lLines[r]
+			}
+			if r < len(cLines) {
+				ct = cLines[r]
+			}
+			if r < len(rLines) {
+				rt = rLines[r]
+			}
+			lp, np := strings.Repeat(" ", len(lPrefix)), strings.Repeat(" ", len(nPrefix))
+			if r == 0 {
+				lp, np = lPrefix, nPrefix
+			}
+			lCell := padRight(truncate(lp+lt, colW), colW)
+			cCell := padRight(truncate(np+ct, colW), colW)
+			rCell := padRight(truncate(np+rt, colW), colW)
+			sb.WriteString("│" + lCell + "│" + lConn + "│" + cCell + "│" + rConn + "│" + rCell + "│\n")
+		}
 	}
 	sb.WriteString("╰" + strings.Repeat("─", colW) + "╯   ╰" + strings.Repeat("─", colW) + "╯   ╰" + strings.Repeat("─", colW) + "╯")
 	return sb.String()

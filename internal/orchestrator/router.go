@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type StepTrace struct {
 	Model     string `json:"model"`
 	LatencyMs int64  `json:"latency_ms"`
 	Tokens    int    `json:"tokens"`
+	InTokens  int    `json:"in_tokens"`
 }
 
 // Result is the output of an orchestrated run.
@@ -37,6 +39,7 @@ type Result struct {
 	Answer           string      `json:"answer"`
 	Plan             string      `json:"plan,omitempty"`
 	Review           string      `json:"review,omitempty"`
+	Model            string      `json:"model,omitempty"`
 	Steps            []StepTrace `json:"steps"`
 	ReasoningSummary string      `json:"reasoning_summary,omitempty"`
 }
@@ -58,6 +61,7 @@ type Request struct {
 	Query        string
 	System       string
 	Messages     []llm.ChatMessage
+	Attachments  []llm.Attachment
 	MaxTokens    int
 	ExplicitRole string
 	Profiles     []config.ProviderProfile
@@ -66,6 +70,41 @@ type Request struct {
 	Mode         string
 	MergeProfile config.ProviderProfile
 	OnEvent      func(lane, status string)
+}
+
+func baseMessages(req Request) []llm.ChatMessage {
+	if len(req.Messages) > 0 {
+		return req.Messages
+	}
+	if strings.TrimSpace(req.Query) != "" {
+		return []llm.ChatMessage{{Role: "user", Content: req.Query}}
+	}
+	return nil
+}
+
+// attachmentsFor keeps PDF inline data only for Gemini; image parts are supported everywhere.
+func attachmentsFor(providerName string, atts []llm.Attachment) []llm.Attachment {
+	if len(atts) == 0 {
+		return nil
+	}
+	out := make([]llm.Attachment, 0, len(atts))
+	for _, a := range atts {
+		if a.MIMEType == "application/pdf" && !strings.EqualFold(providerName, "gemini") {
+			continue
+		}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func appendInstruction(system, extra string) string {
+	if strings.TrimSpace(system) == "" {
+		return extra
+	}
+	return system + "\n\n" + extra
 }
 
 // ClassifyTaskRole picks a role deterministically from a query.
@@ -170,6 +209,11 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		mode = "auto"
 	}
 	role := ClassifyTaskRole(req.Query, req.ExplicitRole)
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+	msgs := baseMessages(req)
 
 	singleCall := func(pickRole string) (Result, error) {
 		prof, ok := PickProfile(req.Profiles, pickRole)
@@ -182,21 +226,29 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		}
 		start := time.Now()
 		resp, err := prov.Generate(ctx, llm.Request{
-			Model:     prof.Model,
-			System:    req.System,
-			Messages:  req.Messages,
-			MaxTokens: req.MaxTokens,
+			Model:       prof.Model,
+			System:      req.System,
+			Messages:    msgs,
+			Attachments: attachmentsFor(prov.Name(), req.Attachments),
+			MaxTokens:   maxTokens,
+			Temperature: 0.2,
 		})
 		if err != nil {
 			return res, err
 		}
+		model := resp.Model
+		if model == "" {
+			model = prof.Model
+		}
 		res.Answer = resp.Content
+		res.Model = model
 		res.Steps = append(res.Steps, StepTrace{
 			Role:      role,
 			Profile:   prof.Name,
-			Model:     prof.Model,
+			Model:     model,
 			LatencyMs: time.Since(start).Milliseconds(),
 			Tokens:    resp.OutTokens,
+			InTokens:  resp.InTokens,
 		})
 		res.ReasoningSummary = FormatStepPill(res.Steps)
 		return res, nil
@@ -212,20 +264,36 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		return singleCall(RoleImplement)
 	}
 
-	// Step 1: plan
+	fallbackSingle := func() (Result, error) {
+		sr, serr := singleCall(RoleImplement)
+		if serr == nil {
+			sr.ReasoningSummary += " (plan unavailable, ran single model)"
+		}
+		return sr, serr
+	}
+
+	// Step 1: plan (failure falls back to single-shot instead of aborting the turn)
 	planProv, err := req.Factory(planProf, resolveSecret(planProf, req.Secrets))
 	if err != nil {
-		return res, err
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		return fallbackSingle()
 	}
 	start := time.Now()
 	planResp, err := planProv.Generate(ctx, llm.Request{
-		Model:     planProf.Model,
-		System:    "You are a planning assistant. Produce a crisp 3-6 bullet plan.",
-		Messages:  req.Messages,
-		MaxTokens: 500,
+		Model:       planProf.Model,
+		System:      appendInstruction(req.System, "Planning step: produce a crisp 3-6 bullet plan for the user's task. Do not write code or diffs yet."),
+		Messages:    msgs,
+		Attachments: attachmentsFor(planProv.Name(), req.Attachments),
+		MaxTokens:   500,
+		Temperature: 0.2,
 	})
-	if err != nil {
-		return res, err
+	if err != nil || strings.TrimSpace(planResp.Content) == "" {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		return fallbackSingle()
 	}
 	res.Plan = planResp.Content
 	res.Steps = append(res.Steps, StepTrace{
@@ -234,33 +302,52 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		Model:     planProf.Model,
 		LatencyMs: time.Since(start).Milliseconds(),
 		Tokens:    planResp.OutTokens,
+		InTokens:  planResp.InTokens,
 	})
 
-	// Step 2: implement (receives plan output)
+	// Step 2: implement — fold plan into the trailing user turn so messages end on
+	// a user instruction (Anthropic prefill / Gemini trailing-model turns break otherwise).
 	implProv, err := req.Factory(implProf, resolveSecret(implProf, req.Secrets))
 	if err != nil {
 		return res, err
 	}
-	implMsgs := append([]llm.ChatMessage{}, req.Messages...)
-	implMsgs = append(implMsgs, llm.ChatMessage{Role: "assistant", Content: "Plan:\n" + planResp.Content})
+	implMsgs := append([]llm.ChatMessage{}, msgs...)
+	planBlock := "\n\n## Plan (from planning step — follow it to implement)\n" + strings.TrimSpace(planResp.Content) +
+		"\n\nImplement the task now following this plan and all formatting instructions. Do not just repeat the plan."
+	if n := len(implMsgs); n > 0 && implMsgs[n-1].Role == "user" {
+		implMsgs[n-1].Content += planBlock
+	} else {
+		implMsgs = append(implMsgs, llm.ChatMessage{Role: "user", Content: "Task: " + req.Query + planBlock})
+	}
 	start = time.Now()
 	implResp, err := implProv.Generate(ctx, llm.Request{
-		Model:     implProf.Model,
-		System:    req.System,
-		Messages:  implMsgs,
-		MaxTokens: req.MaxTokens,
+		Model:       implProf.Model,
+		System:      req.System,
+		Messages:    implMsgs,
+		Attachments: attachmentsFor(implProv.Name(), req.Attachments),
+		MaxTokens:   maxTokens,
+		Temperature: 0.2,
 	})
 	if err != nil {
 		return res, err
 	}
 	res.Answer = implResp.Content
-	res.Steps = append(res.Steps, StepTrace{
+	res.Model = implResp.Model
+	if res.Model == "" {
+		res.Model = implProf.Model
+	}
+	implTrace := StepTrace{
 		Role:      RoleImplement,
 		Profile:   implProf.Name,
 		Model:     implProf.Model,
 		LatencyMs: time.Since(start).Milliseconds(),
 		Tokens:    implResp.OutTokens,
-	})
+		InTokens:  implResp.InTokens,
+	}
+	if implResp.Model != "" {
+		implTrace.Model = implResp.Model
+	}
+	res.Steps = append(res.Steps, implTrace)
 
 	// Step 3: optional review if a distinct review profile exists and reply has a diff.
 	if strings.Contains(implResp.Content, "```diff") || strings.Contains(implResp.Content, "--- ") {
@@ -269,10 +356,14 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 			if revProv, err := req.Factory(reviewProf, resolveSecret(reviewProf, req.Secrets)); err == nil {
 				start = time.Now()
 				if revResp, err := revProv.Generate(ctx, llm.Request{
-					Model:     reviewProf.Model,
-					System:    "You are a reviewer. Check logic and risks briefly.",
-					Messages:  []llm.ChatMessage{{Role: "user", Content: implResp.Content}},
-					MaxTokens: 350,
+					Model:  reviewProf.Model,
+					System: appendInstruction(req.System, "Reviewer step: check the proposed change for logic bugs and risks briefly."),
+					Messages: []llm.ChatMessage{{
+						Role:    "user",
+						Content: "Review this proposed change. Be brief (bullets), or reply OK if solid.\n\n" + implResp.Content,
+					}},
+					MaxTokens:   350,
+					Temperature: 0.2,
 				}); err == nil {
 					res.Review = revResp.Content
 					res.Steps = append(res.Steps, StepTrace{
@@ -281,6 +372,7 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 						Model:     reviewProf.Model,
 						LatencyMs: time.Since(start).Milliseconds(),
 						Tokens:    revResp.OutTokens,
+						InTokens:  revResp.InTokens,
 					})
 				}
 			}
@@ -314,9 +406,23 @@ func RunParallelLanes(ctx context.Context, leftProf, rightProf, mergeProfile con
 			return llm.NewMockProvider(), nil
 		}
 	}
-	if onEvent == nil {
-		onEvent = req.OnEvent
+	rawEvent := onEvent
+	if rawEvent == nil {
+		rawEvent = req.OnEvent
 	}
+	var evMu sync.Mutex
+	safeEvent := func(lane, status string) {
+		if rawEvent != nil {
+			evMu.Lock()
+			rawEvent(lane, status)
+			evMu.Unlock()
+		}
+	}
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+	msgs := baseMessages(req)
 
 	var (
 		lr       LaneResult
@@ -328,60 +434,47 @@ func RunParallelLanes(ctx context.Context, leftProf, rightProf, mergeProfile con
 
 	runLane := func(prof config.ProviderProfile, label string) {
 		defer wg.Done()
-		if onEvent != nil {
-			onEvent(label, "running")
-		}
+		safeEvent(label, "running")
 		prov, err := factory(prof, resolveSecret(prof, req.Secrets))
-		if err != nil {
-			if onEvent != nil {
-				onEvent(label, "error")
+		if err == nil {
+			var resp llm.Response
+			start := time.Now()
+			resp, err = prov.Generate(ctx, llm.Request{
+				Model:       prof.Model,
+				System:      req.System,
+				Messages:    msgs,
+				Attachments: attachmentsFor(prov.Name(), req.Attachments),
+				MaxTokens:   maxTokens,
+				Temperature: 0.2,
+			})
+			if err == nil {
+				mu.Lock()
+				if label == "left" {
+					lr.Left = resp.Content
+				} else {
+					lr.Right = resp.Content
+				}
+				lr.Steps = append(lr.Steps, StepTrace{
+					Role:      label,
+					Profile:   prof.Name,
+					Model:     prof.Model,
+					LatencyMs: time.Since(start).Milliseconds(),
+					Tokens:    resp.OutTokens,
+					InTokens:  resp.InTokens,
+				})
+				mu.Unlock()
+				safeEvent(label, "done")
+				return
 			}
-			mu.Lock()
-			if label == "left" {
-				leftErr = err
-			} else {
-				rightErr = err
-			}
-			mu.Unlock()
-			return
 		}
-		start := time.Now()
-		resp, err := prov.Generate(ctx, llm.Request{
-			Model:     prof.Model,
-			System:    req.System,
-			Messages:  req.Messages,
-			MaxTokens: req.MaxTokens,
-		})
-		if err != nil {
-			if onEvent != nil {
-				onEvent(label, "error")
-			}
-			mu.Lock()
-			if label == "left" {
-				leftErr = err
-			} else {
-				rightErr = err
-			}
-			mu.Unlock()
-			return
-		}
+		safeEvent(label, "error")
 		mu.Lock()
 		if label == "left" {
-			lr.Left = resp.Content
+			leftErr = err
 		} else {
-			lr.Right = resp.Content
+			rightErr = err
 		}
-		lr.Steps = append(lr.Steps, StepTrace{
-			Role:      label,
-			Profile:   prof.Name,
-			Model:     prof.Model,
-			LatencyMs: time.Since(start).Milliseconds(),
-			Tokens:    resp.OutTokens,
-		})
 		mu.Unlock()
-		if onEvent != nil {
-			onEvent(label, "done")
-		}
 	}
 
 	wg.Add(2)
@@ -395,40 +488,152 @@ func RunParallelLanes(ctx context.Context, leftProf, rightProf, mergeProfile con
 	if rightErr != nil {
 		return lr, rightErr
 	}
+	if ctx.Err() != nil {
+		return lr, ctx.Err()
+	}
+	sort.Slice(lr.Steps, func(i, j int) bool { return lr.Steps[i].Role < lr.Steps[j].Role })
 
-	// Build center merged result (auto-combine identical lines, mark differences).
+	// Block-aligned deterministic merge (never interleaves conflicting blocks).
 	lr.Center, lr.Conflicts = autoMergeLines(lr.Left, lr.Right)
-	_ = mergeProfile
+
+	// Optional LLM merge when a merge profile is supplied; falls back on error.
+	if mergeProfile.Provider != "" {
+		safeEvent("merge", "running")
+		merged := ""
+		if mProv, err := factory(mergeProfile, resolveSecret(mergeProfile, req.Secrets)); err == nil {
+			start := time.Now()
+			if mResp, mErr := mProv.Generate(ctx, llm.Request{
+				Model:       mergeProfile.Model,
+				System:      "You are a merge editor. Combine the two candidate answers into one coherent best answer. Never interleave conflicting blocks; keep code/diffs syntactically valid. Output only the merged answer.",
+				Messages:    []llm.ChatMessage{{Role: "user", Content: "Task:\n" + req.Query + "\n\n=== CANDIDATE A ===\n" + lr.Left + "\n\n=== CANDIDATE B ===\n" + lr.Right}},
+				MaxTokens:   maxTokens,
+				Temperature: 0.2,
+			}); mErr == nil && strings.TrimSpace(mResp.Content) != "" {
+				merged = mResp.Content
+				lr.Steps = append(lr.Steps, StepTrace{
+					Role:      "merge",
+					Profile:   mergeProfile.Name,
+					Model:     mergeProfile.Model,
+					LatencyMs: time.Since(start).Milliseconds(),
+					Tokens:    mResp.OutTokens,
+					InTokens:  mResp.InTokens,
+				})
+			}
+		}
+		if ctx.Err() != nil {
+			return lr, ctx.Err()
+		}
+		if merged != "" {
+			lr.Center = merged
+			safeEvent("merge", "done")
+		} else {
+			safeEvent("merge", "error")
+		}
+	}
 	return lr, nil
 }
 
-func autoMergeLines(left, right string) (string, int) {
-	ll := strings.Split(strings.TrimRight(left, "\n"), "\n")
-	rl := strings.Split(strings.TrimRight(right, "\n"), "\n")
-	max := len(ll)
-	if len(rl) > max {
-		max = len(rl)
+// LaneBlock is one aligned unit between two lane outputs.
+type LaneBlock struct {
+	Left  string
+	Right string
+}
+
+func splitLaneLines(s string) []string {
+	trimmed := strings.TrimRight(s, "\n")
+	if trimmed == "" {
+		return nil
 	}
-	var out []string
+	return strings.Split(trimmed, "\n")
+}
+
+// AlignLaneBlocks aligns two answers with LCS so an inserted block on one side
+// doesn't shift-align unrelated lines into false line-by-line conflicts.
+func AlignLaneBlocks(left, right string) []LaneBlock {
+	ll := splitLaneLines(left)
+	rl := splitLaneLines(right)
+	n, m := len(ll), len(rl)
+	if n == 0 && m == 0 {
+		return nil
+	}
+	// shortcut: O(n*m) LCS table; falls back to positional pairing above 4M cells.
+	if n*m > 4_000_000 {
+		limit := n
+		if m > limit {
+			limit = m
+		}
+		blocks := make([]LaneBlock, 0, limit)
+		for i := 0; i < limit; i++ {
+			var b LaneBlock
+			if i < n {
+				b.Left = ll[i]
+			}
+			if i < m {
+				b.Right = rl[i]
+			}
+			blocks = append(blocks, b)
+		}
+		return blocks
+	}
+	dp := make([][]int, n+1)
+	for i := range dp {
+		dp[i] = make([]int, m+1)
+	}
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			if ll[i] == rl[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+	var blocks []LaneBlock
+	var lBuf, rBuf []string
+	flush := func() {
+		if len(lBuf) == 0 && len(rBuf) == 0 {
+			return
+		}
+		blocks = append(blocks, LaneBlock{Left: strings.Join(lBuf, "\n"), Right: strings.Join(rBuf, "\n")})
+		lBuf, rBuf = nil, nil
+	}
+	for i, j := 0, 0; i < n || j < m; {
+		if i < n && j < m && ll[i] == rl[j] {
+			flush()
+			blocks = append(blocks, LaneBlock{Left: ll[i], Right: rl[j]})
+			i++
+			j++
+			continue
+		}
+		if j >= m || (i < n && dp[i+1][j] >= dp[i][j+1]) {
+			lBuf = append(lBuf, ll[i])
+			i++
+		} else {
+			rBuf = append(rBuf, rl[j])
+			j++
+		}
+	}
+	flush()
+	return blocks
+}
+
+func autoMergeLines(left, right string) (string, int) {
+	blocks := AlignLaneBlocks(left, right)
+	out := make([]string, 0, len(blocks))
 	conflicts := 0
-	for i := 0; i < max; i++ {
-		var l, r string
-		if i < len(ll) {
-			l = ll[i]
-		}
-		if i < len(rl) {
-			r = rl[i]
-		}
+	for _, b := range blocks {
 		switch {
-		case l == r:
-			out = append(out, l)
-		case strings.TrimSpace(l) == "":
-			out = append(out, r)
-		case strings.TrimSpace(r) == "":
-			out = append(out, l)
+		case b.Left == b.Right:
+			out = append(out, b.Left)
+		case strings.TrimSpace(b.Left) == "":
+			out = append(out, b.Right)
+		case strings.TrimSpace(b.Right) == "":
+			out = append(out, b.Left)
 		default:
 			conflicts++
-			out = append(out, l)
+			out = append(out, b.Left)
 		}
 	}
 	return strings.Join(out, "\n"), conflicts

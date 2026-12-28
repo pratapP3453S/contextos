@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/parser"
@@ -61,14 +63,108 @@ func initRepo(ctx context.Context, repo string) error {
 	return initRepoWithOptions(ctx, repo, InitOptions{})
 }
 
+// initSpinner displays a lightweight animated progress line on TTY terminals
+// (completely silent when output is piped or redirected in tests).
+type initSpinner struct {
+	mu      sync.Mutex
+	out     io.Writer
+	active  bool
+	label   string
+	started time.Time
+	done    chan struct{}
+	wg      sync.WaitGroup
+}
+
+var initSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func startInitSpinner(out io.Writer, label string) *initSpinner {
+	if out == nil {
+		out = os.Stdout
+	}
+	s := &initSpinner{
+		out:     out,
+		active:  out == os.Stdout && isTTY(),
+		label:   label,
+		started: time.Now(),
+		done:    make(chan struct{}),
+	}
+	if !s.active {
+		return s
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		t := time.NewTicker(80 * time.Millisecond)
+		defer t.Stop()
+		i := 0
+		for {
+			s.mu.Lock()
+			lbl := s.label
+			elapsed := time.Since(s.started).Seconds()
+			fmt.Fprintf(s.out, "\r\x1b[K%s %s  %.1fs", initSpinnerFrames[i%len(initSpinnerFrames)], lbl, elapsed)
+			s.mu.Unlock()
+			i++
+			select {
+			case <-s.done:
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return s
+}
+
+func (s *initSpinner) SetLabel(label string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.label = label
+	s.started = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *initSpinner) StepDone(msg string) {
+	if s == nil || !s.active {
+		return
+	}
+	s.mu.Lock()
+	elapsed := time.Since(s.started).Seconds()
+	fmt.Fprintf(s.out, "\r\x1b[K✓ %s (%.1fs)\n", msg, elapsed)
+	s.mu.Unlock()
+}
+
+func (s *initSpinner) Stop() {
+	if s == nil || !s.active {
+		return
+	}
+	select {
+	case <-s.done:
+		return
+	default:
+		close(s.done)
+	}
+	s.wg.Wait()
+	s.mu.Lock()
+	fmt.Fprint(s.out, "\r\x1b[K")
+	s.mu.Unlock()
+}
+
 // initRepoWithOptions scaffolds .cos/ idempotently and prepares the database.
 func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
 	if !opts.Force && !isCodeProject(repo) {
 		return fmt.Errorf("Not a code project (no .git, manifest, or supported source files found). Pass --force to initialize anyway.")
 	}
+	sp := startInitSpinner(out, "Preparing .cos workspace…")
+	defer sp.Stop()
+
 	cosDir := filepath.Join(repo, ".cos")
 	for _, d := range []string{
 		filepath.Join(cosDir, "cache"),
@@ -111,19 +207,36 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 	if err != nil {
 		return err
 	}
+	sp.SetLabel("Scanning & indexing source files…")
 	stats, err := parser.SyncRepo(ctx, db, repo, branch.ID, cfg)
 	if err != nil {
 		return err
 	}
+	sp.StepDone(fmt.Sprintf("Indexed repository (%d parsed, %d skipped)", stats.Parsed, stats.Skipped))
+
+	sp.SetLabel("Resolving call & import graph…")
 	if _, err := db.ResolveEdges(ctx, branch.ID); err != nil {
 		return err
 	}
-	if ws, werr := wiki.SyncWiki(ctx, db, repo, branch.ID); werr == nil {
-		fmt.Printf("Wiki synced: modules=%d generated=%d imported_docs=%d\n", ws.Modules, ws.Generated, ws.ImportedDocs)
-	}
+	sp.StepDone("Resolved dependency graph")
 
-	fmt.Println("Initialized .cos in", repo)
-	fmt.Println(stats.String())
+	sp.SetLabel("Building wiki & hydrating shared summaries…")
+	if ws, werr := wiki.SyncWiki(ctx, db, repo, branch.ID); werr == nil {
+		if sp.active {
+			sp.StepDone(fmt.Sprintf("Wiki synced (%d modules, %d generated, %d docs)", ws.Modules, ws.Generated, ws.ImportedDocs))
+		} else {
+			fmt.Fprintf(out, "Wiki synced: modules=%d generated=%d imported_docs=%d\n", ws.Modules, ws.Generated, ws.ImportedDocs)
+		}
+	}
+	sp.SetLabel("Writing PM briefing (NOW.md)…")
+	_, _ = wiki.UpdateNow(ctx, db, repo)
+	sp.StepDone("PM briefing ready")
+	sp.Stop()
+	_ = db.Close()
+
+	fmt.Fprintln(out, "Initialized .cos in", repo)
+	fmt.Fprintln(out, stats.String())
+	fmt.Fprintln(out, "PM Briefing ready (.cos/wiki/NOW.md + index.md, 0 AI tokens). Optional AI summaries: 'cos wiki build'.")
 	if !opts.NoRules {
 		if changed, err := rules.EnsureRuleFiles(repo); err != nil {
 			fmt.Fprintln(os.Stderr, "warning: could not write rule files:", err)
@@ -132,14 +245,15 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 		}
 	}
 	maybeUpdateGitignore(repo, opts)
+	maybeInstallHooks(repo, opts)
 	fmt.Println("Tip: connect Antigravity / Claude Code / Cursor with 'cos mcp install --target all'")
 	return nil
 }
 
 // maybeUpdateGitignore asks permission (unless --yes) before appending only
-// missing local ContextOS entries (.cos/index.db*, .cos/cache/) to .gitignore.
+// missing local ContextOS entries (.cos/index.db*, .cos/cache/, NOW.md) to .gitignore.
 func maybeUpdateGitignore(repo string, opts InitOptions) {
-	required := []string{".cos/index.db*", ".cos/cache/"}
+	required := []string{".cos/index.db*", ".cos/cache/", ".cos/wiki/NOW.md"}
 	giPath := filepath.Join(repo, ".gitignore")
 	existing := ""
 	if data, err := os.ReadFile(giPath); err == nil {
@@ -188,6 +302,38 @@ func maybeUpdateGitignore(repo string, opts InitOptions) {
 		return
 	}
 	fmt.Fprintln(out, msg)
+}
+
+func maybeInstallHooks(repo string, opts InitOptions) {
+	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
+		return
+	}
+	if st := GitHooksStatus(repo); strings.Contains(st, "installed:") && strings.Contains(st, "post-commit") {
+		return
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	approved, prompted := ui.PromptConfirm(ui.PromptConfig{
+		Title:      "Install Git auto-sync hooks?",
+		Message:    "Auto-run 'cos sync' silently on git pull/branch switch/commit (post-merge, post-checkout, post-commit). Existing hooks are preserved.",
+		YesLabel:   "Install hooks",
+		NoLabel:    "Skip",
+		DefaultYes: true,
+		AutoYes:    opts.Yes,
+		In:         opts.In,
+		Out:        out,
+	})
+	if !approved {
+		if !prompted {
+			fmt.Fprintln(out, "Tip: run 'cos hooks install' to auto-sync .cos and wiki after git pull/checkout.")
+		}
+		return
+	}
+	if msg, err := InstallGitHooks(repo); err == nil {
+		fmt.Fprintln(out, msg)
+	}
 }
 
 // UpdateGitignoreEntries idempotently appends only missing entries into repo's

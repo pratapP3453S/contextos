@@ -15,13 +15,34 @@ import (
 
 // BuildResult is the output of context compilation.
 type BuildResult struct {
-	Prompt         string
-	Packed         []PackedItem
-	UsedTokens     int
-	Budget         int
-	BaselineTokens int
-	SavedPercent   float64
-	Anchors        []string
+	Prompt             string
+	Packed             []PackedItem
+	UsedTokens         int
+	Budget             int
+	BaselineTokens     int // full raw tokens of core anchor files (realistic grep-first baseline)
+	RepoBaselineTokens int // raw tokens of all candidate files considered before packing
+	TouchedFiles       int // number of unique core anchor files used for BaselineTokens
+	SavedPercent       float64
+	Anchors            []string
+	GrepHits           []GrepHit
+}
+
+// FormatSavings renders a credible, grep-first comparison between packed tokens
+// and the full raw tokens of the core anchor files a normal AI would open.
+func FormatSavings(used, baseline, coreFiles int, savedPct float64) string {
+	fmtTok := func(n int) string {
+		if n >= 1000 {
+			return fmt.Sprintf("%.1fk", float64(n)/1000.0)
+		}
+		return fmt.Sprintf("%d", n)
+	}
+	if baseline > 0 && coreFiles > 0 && used < baseline {
+		return fmt.Sprintf("%d vs %s est. (%d core · %.0f%% smaller)", used, fmtTok(baseline), coreFiles, savedPct)
+	}
+	if coreFiles > 0 {
+		return fmt.Sprintf("%d tok (%d core files)", used, coreFiles)
+	}
+	return fmt.Sprintf("%d tok", used)
 }
 
 var stopWords = map[string]bool{
@@ -54,6 +75,17 @@ func ExtractKeywords(query string) []string {
 
 // BuildContext compiles a small prompt for query under budget tokens.
 func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int) (BuildResult, error) {
+	return buildContext(ctx, db, repoRoot, branchID, query, budget, true)
+}
+
+// BuildContextMap compiles a budgeted briefing + navigation map (file paths, line
+// ranges, signatures, roles) without raw code bodies, for MCP agents that have
+// their own file-reading tools.
+func BuildContextMap(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int) (BuildResult, error) {
+	return buildContext(ctx, db, repoRoot, branchID, query, budget, false)
+}
+
+func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int, includeCode bool) (BuildResult, error) {
 	res := BuildResult{Budget: budget}
 	if budget <= 0 {
 		budget = 8000
@@ -97,7 +129,7 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		for _, r := range trie.SearchPrefix(kw, 5) {
 			anchorSymbols[r.ID] = r
 		}
-		hits, err := db.SearchSymbolsFTS(ctx, kw, 10)
+		hits, err := db.SearchSymbolsFTSOnBranch(ctx, branchID, kw, 10)
 		if err == nil {
 			for _, h := range hits {
 				anchorSymbols[h.ID] = h.SymbolTrieRow
@@ -111,6 +143,31 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		return res, err
 	}
 	cg := graph.Build(gd)
+	// Smart grep fallback: run ONLY when the query has exact literal patterns
+	// (quoted text, ENV_VAR, error code, dotted config key) OR when AST/FTS5 missed completely.
+	litTerms := DetectLiteralTerms(query)
+	if len(litTerms) > 0 || (len(anchorSymbols) == 0 && len(anchorFiles) == 0) {
+		grepTerms := litTerms
+		if len(grepTerms) == 0 {
+			for _, kw := range keywords {
+				if len(kw) >= 3 {
+					grepTerms = append(grepTerms, kw)
+				}
+				if len(grepTerms) >= 3 {
+					break
+				}
+			}
+		}
+		if hits := SmartGrep(ctx, repoRoot, grepTerms, 10); len(hits) > 0 {
+			res.GrepHits = hits
+			for _, h := range hits {
+				if f, ok := fileIDByPath[h.Path]; ok {
+					anchorFiles[f.ID] = true
+				}
+			}
+		}
+	}
+
 	if len(anchorSymbols) == 0 && len(anchorFiles) == 0 {
 		// Fallback: all files if query has no keyword match at all.
 		for _, f := range fileRows {
@@ -135,33 +192,92 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		}
 	}
 
+	makeFileCandidate := func(fid int64, prio float64) ContextCandidate {
+		f := cg.FilesByID[fid]
+		if includeCode {
+			full := readWholeFile(repoRoot, f.Path)
+			sig := signatureDigest(symRows, fid)
+			if sig == "" {
+				sig = full
+			}
+			ft := CountTokens(full).Tokens
+			addFileTokens(fid, ft)
+			return ContextCandidate{
+				ItemKind:      "file",
+				FileID:        fid,
+				DisplayRef:    f.Path,
+				FullText:      full,
+				SignatureText: sig,
+				FullTokens:    ft,
+				SigTokens:     CountTokens(sig).Tokens,
+				Priority:      prio,
+			}
+		}
+		// Map mode: raw bytes are counted only for the local savings baseline and
+		// never placed in prompt candidates.
+		addFileTokens(fid, CountTokens(readWholeFile(repoRoot, f.Path)).Tokens)
+		digest := fileMapDigest(symRows, fid, 25)
+		if digest == "" {
+			digest = "(no indexed symbols — read file directly if needed)"
+		}
+		shortDigest := fileMapDigest(symRows, fid, 8)
+		if shortDigest == "" {
+			shortDigest = digest
+		}
+		return ContextCandidate{
+			ItemKind:      "file",
+			FileID:        fid,
+			DisplayRef:    f.Path,
+			FullText:      digest,
+			SignatureText: shortDigest,
+			FullTokens:    CountTokens(digest).Tokens,
+			SigTokens:     CountTokens(shortDigest).Tokens,
+			Priority:      prio,
+		}
+	}
+
 	// Anchor symbols (priority 100).
 	for _, s := range anchorSymbols {
 		if seenSymbol[s.ID] {
 			continue
 		}
 		seenSymbol[s.ID] = true
-		full := readSymbolLines(repoRoot, s)
-		sig := strings.TrimSpace(s.Signature)
-		if s.Docstring != "" {
-			sig = sig + "\n" + s.Docstring
+		var cand ContextCandidate
+		if includeCode {
+			full := readSymbolLines(repoRoot, s)
+			sig := strings.TrimSpace(s.Signature)
+			if s.Docstring != "" {
+				sig = sig + "\n" + s.Docstring
+			}
+			if strings.TrimSpace(full) == "" {
+				full = sig
+			}
+			cand = ContextCandidate{
+				ItemKind:      "symbol",
+				FileID:        s.FileID,
+				SymbolID:      s.ID,
+				DisplayRef:    fmt.Sprintf("%s:%s", s.FilePath, s.QualifiedName),
+				FullText:      full,
+				SignatureText: sig,
+				FullTokens:    CountTokens(full).Tokens,
+				SigTokens:     CountTokens(sig).Tokens,
+				Priority:      100,
+			}
+		} else {
+			ref, text, shortSig := symbolMapEntry(s)
+			cand = ContextCandidate{
+				ItemKind:      "symbol",
+				FileID:        s.FileID,
+				SymbolID:      s.ID,
+				DisplayRef:    ref,
+				FullText:      text,
+				SignatureText: shortSig,
+				FullTokens:    CountTokens(text).Tokens,
+				SigTokens:     CountTokens(shortSig).Tokens,
+				Priority:      100,
+			}
 		}
-		if strings.TrimSpace(full) == "" {
-			full = sig
-		}
-		ft := CountTokens(full).Tokens
-		st := CountTokens(sig).Tokens
-		candidates = append(candidates, ContextCandidate{
-			ItemKind:      "symbol",
-			FileID:        s.FileID,
-			SymbolID:      s.ID,
-			DisplayRef:    fmt.Sprintf("%s:%s", s.FilePath, s.QualifiedName),
-			FullText:      full,
-			SignatureText: sig,
-			FullTokens:    ft,
-			SigTokens:     st,
-			Priority:      100,
-		})
+		candidates = append(candidates, cand)
 		res.Anchors = append(res.Anchors, s.QualifiedName)
 	}
 
@@ -185,23 +301,7 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			continue
 		}
 		seenFile[fid] = true
-		full := readWholeFile(repoRoot, f.Path)
-		sig := signatureDigest(symRows, fid)
-		if sig == "" {
-			sig = full
-		}
-		ft := CountTokens(full).Tokens
-		addFileTokens(fid, ft)
-		candidates = append(candidates, ContextCandidate{
-			ItemKind:      "file",
-			FileID:        fid,
-			DisplayRef:    f.Path,
-			FullText:      full,
-			SignatureText: sig,
-			FullTokens:    ft,
-			SigTokens:     CountTokens(sig).Tokens,
-			Priority:      100,
-		})
+		candidates = append(candidates, makeFileCandidate(fid, 100))
 		res.Anchors = append(res.Anchors, f.Path)
 	}
 
@@ -246,28 +346,11 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		if seenFile[fid] || anchorFiles[fid] {
 			continue
 		}
-		f, ok := cg.FilesByID[fid]
-		if !ok {
+		if _, ok := cg.FilesByID[fid]; !ok {
 			continue
 		}
 		seenFile[fid] = true
-		full := readWholeFile(repoRoot, f.Path)
-		sig := signatureDigest(symRows, fid)
-		if sig == "" {
-			sig = full
-		}
-		ft := CountTokens(full).Tokens
-		addFileTokens(fid, ft)
-		candidates = append(candidates, ContextCandidate{
-			ItemKind:      "file",
-			FileID:        fid,
-			DisplayRef:    f.Path,
-			FullText:      full,
-			SignatureText: sig,
-			FullTokens:    ft,
-			SigTokens:     CountTokens(sig).Tokens,
-			Priority:      neighborPriority[fid],
-		})
+		candidates = append(candidates, makeFileCandidate(fid, neighborPriority[fid]))
 	}
 
 	// Knowledge-graph-guided memory & LLM wiki injection:
@@ -341,47 +424,121 @@ func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			candidates = append(candidates, memoryCandidateWithPriority(n, 60))
 		}
 	}
-	// Inject a compact LLM Wiki router overview when budget allows.
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, ".cos", "wiki", "README.md")); err == nil {
-		summary := strings.TrimSpace(string(raw))
-		if len(summary) > 800 {
-			summary = summary[:800] + "\n... [see .cos/wiki/README.md]"
+	// Fixed PM Briefing (full wiki index, current state, top decisions) is packed
+	// first and pinned at the front of the prompt so code can never crowd it out.
+	briefingItems, briefingUsed := buildBriefing(repoRoot, budget)
+	restBudget := budget - briefingUsed
+	if restBudget < 0 {
+		restBudget = 0
+	}
+	rp, rused := PackGreedy(candidates, restBudget)
+	packed := make([]PackedItem, 0, len(briefingItems)+len(rp))
+	packed = append(packed, briefingItems...)
+	packed = append(packed, rp...)
+	res.Packed = reorderPacked(packed, cg)
+	res.UsedTokens = briefingUsed + rused
+
+	repoBaseline := 0
+	for _, t := range baselineByFile {
+		repoBaseline += t
+	}
+	res.RepoBaselineTokens = repoBaseline
+
+	// Realistic grep-first baseline: count full raw tokens ONLY for the core
+	// anchor files (Priority >= 100, capped at top 6), matching what a smart AI
+	// actually opens after grepping rather than claiming it reads all 44 files.
+	coreByFile := map[int64]int{}
+	addCoreFile := func(fid int64) {
+		if fid == 0 || len(coreByFile) >= 6 {
+			return
 		}
-		if summary != "" {
-			ft := CountTokens(summary).Tokens
-			candidates = append(candidates, ContextCandidate{
-				ItemKind:      "memory_note",
-				DisplayRef:    ".cos/wiki/README.md",
-				FullText:      summary,
-				SignatureText: summary,
-				FullTokens:    ft,
-				SigTokens:     ft,
-				Priority:      55,
-			})
+		if _, ok := coreByFile[fid]; ok {
+			return
+		}
+		if t, ok := baselineByFile[fid]; ok && t > 0 {
+			coreByFile[fid] = t
+			return
+		}
+		if f, ok := cg.FilesByID[fid]; ok && f.Path != "" {
+			if raw, rerr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(f.Path))); rerr == nil {
+				coreByFile[fid] = CountTokens(string(raw)).Tokens
+			}
 		}
 	}
-
-	packed, used := PackGreedy(candidates, budget)
-	res.Packed = reorderPacked(packed, cg)
-	res.UsedTokens = used
+	for _, p := range res.Packed {
+		if p.Candidate.ItemKind != "briefing" && p.Candidate.Priority >= 100 {
+			addCoreFile(p.Candidate.FileID)
+		}
+	}
+	if len(coreByFile) == 0 {
+		for _, p := range res.Packed {
+			if p.Candidate.ItemKind != "briefing" && p.IncludeMode == "full" {
+				addCoreFile(p.Candidate.FileID)
+			}
+		}
+	}
+	if !includeCode {
+		// Exact budget guard over the rendered map (briefing headers, code map,
+		// grep lines and next-step footer all counted). Never drops briefing.
+		grepN := min(8, len(res.GrepHits))
+		for {
+			res.Prompt = renderMapPrompt(query, res.Packed, res.GrepHits[:grepN])
+			if CountTokens(res.Prompt).Tokens <= budget {
+				break
+			}
+			drop := -1
+			for i := len(res.Packed) - 1; i >= 0; i-- {
+				if res.Packed[i].Candidate.ItemKind != "briefing" {
+					drop = i
+					break
+				}
+			}
+			if drop >= 0 {
+				res.Packed = append(res.Packed[:drop], res.Packed[drop+1:]...)
+				continue
+			}
+			if grepN > 0 {
+				grepN--
+				continue
+			}
+			break
+		}
+		res.UsedTokens = CountTokens(res.Prompt).Tokens
+	}
 
 	baseline := 0
-	for _, t := range baselineByFile {
+	for _, t := range coreByFile {
 		baseline += t
 	}
+	if baseline == 0 {
+		baseline = res.UsedTokens
+	}
+	res.TouchedFiles = len(coreByFile)
 	res.BaselineTokens = baseline
-	if baseline > 0 {
-		saved := (1 - float64(used)/float64(baseline)) * 100
-		if saved < 0 {
-			saved = 0
-		}
-		if used > 0 && saved >= 99.5 {
+	if baseline > 0 && res.UsedTokens < baseline {
+		saved := (1 - float64(res.UsedTokens)/float64(baseline)) * 100
+		if saved > 99.0 {
 			saved = 99.0
 		}
 		res.SavedPercent = saved
+	} else {
+		res.SavedPercent = 0
 	}
 
-	res.Prompt = buildPrompt(query, res.Packed)
+	if includeCode {
+		res.Prompt = buildPrompt(query, res.Packed)
+		if len(res.GrepHits) > 0 {
+			var gb strings.Builder
+			gb.WriteString("\n\n## Exact Text Matches (grep fallback)\n")
+			for i, h := range res.GrepHits {
+				if i >= 8 {
+					break
+				}
+				fmt.Fprintf(&gb, "- `%s:%d`: %s\n", h.Path, h.Line, h.Snippet)
+			}
+			res.Prompt += gb.String()
+		}
+	}
 	return res, nil
 }
 
@@ -422,6 +579,13 @@ func reorderPacked(packed []PackedItem, cg *graph.CodeGraph) []PackedItem {
 	out := make([]PackedItem, len(packed))
 	copy(out, packed)
 	sort.SliceStable(out, func(i, j int) bool {
+		bi, bj := out[i].Candidate.ItemKind == "briefing", out[j].Candidate.ItemKind == "briefing"
+		if bi != bj {
+			return bi // PM briefing always first
+		}
+		if bi && bj {
+			return false // keep briefing item order (index, NOW, decisions)
+		}
 		fi, fj := out[i].Candidate.FileID, out[j].Candidate.FileID
 		if fi == 0 && fj == 0 {
 			return false
@@ -437,14 +601,30 @@ func reorderPacked(packed []PackedItem, cg *graph.CodeGraph) []PackedItem {
 	return out
 }
 
-func buildPrompt(query string, packed []PackedItem) string {
-	var sb strings.Builder
+func writeTaskAndBriefing(sb *strings.Builder, query string, packed []PackedItem) {
 	sb.WriteString("## Task\n")
 	sb.WriteString(strings.TrimSpace(query))
+	briefCount := 0
+	for _, p := range packed {
+		if p.Candidate.ItemKind != "briefing" {
+			continue
+		}
+		if briefCount == 0 {
+			sb.WriteString("\n\n## Project Briefing\n")
+			sb.WriteString("Persistent project map, current state, and active decisions. Open linked `.cos/wiki/` pages (via `cos_wiki` or file read) only when relevant to the task.\n")
+		}
+		briefCount++
+		fmt.Fprintf(sb, "\n### %s\n%s\n", p.Candidate.DisplayRef, strings.TrimSpace(p.Text))
+	}
+}
+
+func buildPrompt(query string, packed []PackedItem) string {
+	var sb strings.Builder
+	writeTaskAndBriefing(&sb, query, packed)
 	sb.WriteString("\n\n## Context\n")
 	codeCount := 0
 	for _, p := range packed {
-		if p.Candidate.ItemKind == "memory_note" {
+		if p.Candidate.ItemKind == "memory_note" || p.Candidate.ItemKind == "briefing" {
 			continue
 		}
 		codeCount++

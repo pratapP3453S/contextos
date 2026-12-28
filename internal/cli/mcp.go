@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/pratapP3453S/contextos/internal/mcpserver"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 	"github.com/spf13/cobra"
 )
 
@@ -119,5 +120,8 @@ func runMcpInstall(repo, target string, global bool, out interface{ Write([]byte
 		fmt.Fprintf(out, "Updated %s (%s)\n", rel, name)
 	}
 	fmt.Fprintln(out, "Restart or reload your IDE / CLI to load the ContextOS MCP server.")
+	if wiki.NeedsBootstrap(repo) {
+		fmt.Fprintln(out, "Tip: on first MCP connect, your editor AI can bootstrap .cos/wiki/ (architecture.md, conventions.md & core summaries) via cos_save_wiki_page.")
+	}
 	return nil
 }

@@ -11,19 +11,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pratapP3453S/contextos/internal/compiler"
 	"github.com/pratapP3453S/contextos/internal/graph"
+	"github.com/pratapP3453S/contextos/internal/memory"
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/verify"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 )
 
 // ----- Input types -----
 
 type contextInput struct {
-	Query  string   `json:"query" jsonschema:"task or question to build context for"`
-	Budget int      `json:"budget,omitempty" jsonschema:"token budget (default from config)"`
-	Files  []string `json:"files,omitempty" jsonschema:"optional file paths to prioritize"`
+	Query       string   `json:"query" jsonschema:"task or question to build context for"`
+	Budget      int      `json:"budget,omitempty" jsonschema:"token budget (default from config)"`
+	Files       []string `json:"files,omitempty" jsonschema:"optional file paths to prioritize"`
+	IncludeCode bool     `json:"include_code,omitempty" jsonschema:"include raw code bodies (default false: return briefing plus file/line/signature map so you read only needed lines with your own file tools)"`
 }
 
 type blastInput struct {
@@ -59,19 +62,38 @@ type wikiInput struct {
 	Page string `json:"page,omitempty" jsonschema:"relative wiki page under .cos/wiki/ (default README.md), e.g. file-map.md or modules/auth.md"`
 }
 
+type saveWikiSummaryInput struct {
+	Module  string `json:"module" jsonschema:"module name or slug (e.g. apps/pi or types)"`
+	Summary string `json:"summary" jsonschema:"concise plain-English Markdown summary (<140 words): purpose, key flows, and connections"`
+}
+
+type saveWikiPageInput struct {
+	Page    string `json:"page" jsonschema:"target wiki page: architecture.md, conventions.md, decisions.md, or concepts/<name>.md"`
+	Content string `json:"content" jsonschema:"concise, factual Markdown content (max 12 KB) capturing structure, flows, and intent"`
+}
+
+type handoffInput struct {
+	Focus    string   `json:"focus,omitempty" jsonschema:"current task or goal the next session should focus on"`
+	Next     string   `json:"next,omitempty" jsonschema:"next concrete step for the next session to take"`
+	Blockers string   `json:"blockers,omitempty" jsonschema:"open blockers, failing checks or unresolved questions"`
+	Summary  string   `json:"summary,omitempty" jsonschema:"brief summary of what was done and current state"`
+	Files    []string `json:"files,omitempty" jsonschema:"repo-relative paths of key files in progress for the next session to open"`
+	Clear    bool     `json:"clear,omitempty" jsonschema:"clear the saved handoff (e.g. task finished) instead of saving a new one"`
+}
+
 // registerTools adds the ContextOS tools to the MCP server.
 func registerTools(srv *mcp.Server, e *engine) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "cos_context",
 		Title:       "ContextOS context",
-		Description: "Compile a small, topo-ordered Markdown context (code, symbols, ADRs) for a task under a token budget. Prefer this over reading many files directly.",
+		Description: "Get a Project Briefing (wiki index, current NOW state, active decisions) plus a budgeted, topo-ordered code map (file paths, line ranges, signatures, roles, team notes) for a task. Raw code bodies are not pre-packed by default: read only the listed paths/lines you need with your own file tools. Pass include_code=true only if you cannot read files directly.",
 		Annotations: readOnlyAnnotations("ContextOS context"),
 	}, e.toolContext)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "cos_blast_radius",
 		Title:       "ContextOS blast radius",
-		Description: "Show direct callers, transitive callers and related tests affected by changing a file or symbol. Call before editing shared code.",
+		Description: "Show direct callers, transitive callers and related tests affected by changing a file or symbol. Symbol targets (name, qualified name, or file.go:Symbol) follow call edges and report calling symbols with path:line; file targets follow import+call dependents. Call before editing shared code.",
 		Annotations: readOnlyAnnotations("ContextOS blast radius"),
 	}, e.toolBlastRadius)
 
@@ -113,9 +135,77 @@ func registerTools(srv *mcp.Server, e *engine) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "cos_wiki",
 		Title:       "ContextOS wiki",
-		Description: "Read the auto-synced .cos/wiki/ router (README.md), file-map.md, dependencies.md, or a module page (modules/<name>.md).",
+		Description: "Read the auto-synced .cos/wiki/ router (README.md), file-map.md, dependencies.md, or a module page (modules/<name>.md, with AI summary or staleness notice).",
 		Annotations: readOnlyAnnotations("ContextOS wiki"),
 	}, e.toolWiki)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "cos_save_wiki_summary",
+		Title:       "ContextOS save wiki summary",
+		Description: "Save a concise plain-English AI module summary to .cos/wiki/summaries/ and index it into memory_fts so future cos_context and local lookups stay accurate.",
+		Annotations: writeAnnotations("ContextOS save wiki summary"),
+	}, e.toolSaveWikiSummary)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "cos_save_wiki_page",
+		Title:       "ContextOS save wiki page",
+		Description: "Save an AI-authored LLM Wiki core or concept page (architecture.md, conventions.md, decisions.md, concepts/<name>.md), index it into memory_fts, update index.md/log.md, and complete first-time bootstrap when architecture.md is saved.",
+		Annotations: writeAnnotations("ContextOS save wiki page"),
+	}, e.toolSaveWikiPage)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "cos_handoff",
+		Title:       "ContextOS handoff",
+		Description: "Save a session handoff (focus, next, blockers, summary, files) for the next AI session at 0 AI tokens. Persisted across restarts and pinned into .cos/wiki/NOW.md and the cos_context Project Briefing until replaced or cleared with clear=true. Call before ending a session or pausing mid-task.",
+		Annotations: writeAnnotations("ContextOS handoff"),
+	}, e.toolHandoff)
+}
+
+// ----- cos_handoff -----
+
+func (e *engine) toolHandoff(ctx context.Context, req *mcp.CallToolRequest, in handoffInput) (*mcp.CallToolResult, any, error) {
+	unlock, err := e.lockReady(ctx)
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	defer unlock()
+
+	if in.Clear {
+		if err := memory.ClearHandoff(e.cosDir); err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		if _, err := wiki.UpdateNow(ctx, e.db, e.repoRoot); err != nil {
+			return errorResult("handoff cleared but NOW.md refresh failed: " + err.Error()), nil, nil
+		}
+		return textResult("Cleared session handoff and refreshed .cos/wiki/NOW.md."), nil, nil
+	}
+
+	h := memory.Handoff{
+		Focus:    in.Focus,
+		Next:     in.Next,
+		Blockers: in.Blockers,
+		Summary:  in.Summary,
+		Files:    in.Files,
+	}
+	if err := memory.SaveHandoff(e.cosDir, h); err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	// Refresh NOW.md immediately so both cos_context and CLI cos ask brief the next session.
+	if _, err := wiki.UpdateNow(ctx, e.db, e.repoRoot); err != nil {
+		return errorResult("handoff saved but NOW.md refresh failed: " + err.Error()), nil, nil
+	}
+	saved := memory.LoadHandoff(e.cosDir)
+	var sb strings.Builder
+	sb.WriteString("Saved session handoff (0 AI tokens) and updated .cos/wiki/NOW.md.\nThe next session's cos_context Project Briefing will lead with this handoff until replaced or clear=true.")
+	if saved != nil {
+		if saved.Focus != "" {
+			sb.WriteString("\nFocus: " + saved.Focus)
+		}
+		if saved.Next != "" {
+			sb.WriteString("\nNext: " + saved.Next)
+		}
+	}
+	return textResult(sb.String()), nil, nil
 }
 
 // ----- cos_context -----
@@ -138,7 +228,12 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	if len(in.Files) > 0 {
 		compileQuery = query + " " + strings.Join(in.Files, " ")
 	}
-	built, err := compiler.BuildContext(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget)
+	var built compiler.BuildResult
+	if in.IncludeCode {
+		built, err = compiler.BuildContext(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget)
+	} else {
+		built, err = compiler.BuildContextMap(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget)
+	}
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -157,9 +252,11 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	fmt.Fprintf(&sb, "used_tokens: %d\n", built.UsedTokens)
 	fmt.Fprintf(&sb, "budget: %d\n", built.Budget)
 	fmt.Fprintf(&sb, "baseline_tokens: %d\n", built.BaselineTokens)
+	fmt.Fprintf(&sb, "touched_files: %d\n", built.TouchedFiles)
 	fmt.Fprintf(&sb, "saved_pct: %.1f\n", built.SavedPercent)
 	fmt.Fprintf(&sb, "skipped_count: %d\n", skipped)
-	fmt.Fprintf(&sb, "context_items: %d\n\n", len(built.Packed))
+	fmt.Fprintf(&sb, "context_items: %d\n", len(built.Packed))
+	fmt.Fprintf(&sb, "response_style: %s\n\n", compiler.ResponseStyleHint(query))
 	sb.WriteString(built.Prompt)
 	return textResult(sb.String()), nil, nil
 }
@@ -183,28 +280,90 @@ func (e *engine) toolBlastRadius(ctx context.Context, req *mcp.CallToolRequest, 
 	if e.cg == nil {
 		return errorResult("graph is not ready (run 'cos sync')"), nil, nil
 	}
-	fid, resolved := resolveTargetFile(e.cg, target)
-	if fid == 0 {
+	bt := graph.ResolveBlastTarget(e.cg, target)
+	if bt.FileID == 0 && len(bt.SymbolIDs) == 0 {
 		return errorResult(fmt.Sprintf("target %q not found in index", target)), nil, nil
 	}
-	impact := e.cg.BlastRadius(fid, depth)
-	var direct, transitive, tests []graph.ImpactNode
-	for _, n := range impact {
+	var sb strings.Builder
+	if bt.FileID != 0 {
+		impact := e.cg.BlastRadius(bt.FileID, depth)
+		fmt.Fprintf(&sb, "Blast radius for %s (depth %d)\n", bt.FilePath, depth)
+		writeImpactSection(&sb, "Direct callers (depth 1)", filterDepth(impact, true))
+		writeImpactSection(&sb, "Transitive callers (depth 2+)", filterDepth(impact, false))
+		var tests []graph.ImpactNode
+		for _, n := range impact {
+			if n.IsTest {
+				tests = append(tests, n)
+			}
+		}
+		writeImpactSection(&sb, "Related test files", tests)
+		return textResult(sb.String()), nil, nil
+	}
+
+	syms := e.cg.SymbolBlastRadius(bt.SymbolIDs, depth)
+	if len(syms) == 0 {
+		impact := e.cg.FileBlastRadiusMulti(bt.SourceFileIDs(e.cg), depth)
+		fmt.Fprintf(&sb, "Blast radius for %s (symbol, depth %d)\n", bt.Label, depth)
+		sb.WriteString("(no resolved call-edge callers; showing file-level dependents)\n")
+		writeImpactSection(&sb, "Direct callers (depth 1)", filterDepth(impact, true))
+		writeImpactSection(&sb, "Transitive callers (depth 2+)", filterDepth(impact, false))
+		var tests []graph.ImpactNode
+		for _, n := range impact {
+			if n.IsTest {
+				tests = append(tests, n)
+			}
+		}
+		writeImpactSection(&sb, "Related test files", tests)
+		return textResult(sb.String()), nil, nil
+	}
+
+	fmt.Fprintf(&sb, "Blast radius for %s (symbol, depth %d)\n", bt.Label, depth)
+	if len(bt.SymbolIDs) == 1 {
+		if s, ok := e.cg.SymbolsByID[bt.SymbolIDs[0]]; ok {
+			fmt.Fprintf(&sb, "Defined at %s:%d\n", bt.FilePath, s.StartLine)
+		}
+	}
+	writeSymbolImpactSection(&sb, "Direct callers (depth 1)", filterSymbolDepth(syms, true))
+	writeSymbolImpactSection(&sb, "Transitive callers (depth 2+)", filterSymbolDepth(syms, false))
+	var tests []graph.SymbolImpactNode
+	for _, n := range syms {
 		if n.IsTest {
 			tests = append(tests, n)
 		}
-		if n.Depth == 1 {
-			direct = append(direct, n)
-		} else {
-			transitive = append(transitive, n)
+	}
+	writeSymbolImpactSection(&sb, "Related test files", tests)
+	return textResult(sb.String()), nil, nil
+}
+
+func filterDepth(nodes []graph.ImpactNode, depthOne bool) []graph.ImpactNode {
+	var out []graph.ImpactNode
+	for _, n := range nodes {
+		if (n.Depth == 1) == depthOne {
+			out = append(out, n)
 		}
 	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Blast radius for %s (depth %d)\n", resolved, depth)
-	writeImpactSection(&sb, "Direct callers (depth 1)", direct)
-	writeImpactSection(&sb, "Transitive callers (depth 2+)", transitive)
-	writeImpactSection(&sb, "Related test files", tests)
-	return textResult(sb.String()), nil, nil
+	return out
+}
+
+func filterSymbolDepth(nodes []graph.SymbolImpactNode, depthOne bool) []graph.SymbolImpactNode {
+	var out []graph.SymbolImpactNode
+	for _, n := range nodes {
+		if (n.Depth == 1) == depthOne {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func writeSymbolImpactSection(sb *strings.Builder, title string, nodes []graph.SymbolImpactNode) {
+	fmt.Fprintf(sb, "\n%s:\n", title)
+	if len(nodes) == 0 {
+		sb.WriteString("  (none)\n")
+		return
+	}
+	for _, n := range nodes {
+		fmt.Fprintf(sb, "  [%d] %s:%d  %s\n", n.Depth, n.Path, n.Line, n.Name)
+	}
 }
 
 func writeImpactSection(sb *strings.Builder, title string, nodes []graph.ImpactNode) {
@@ -376,7 +535,7 @@ func (e *engine) toolSearch(ctx context.Context, req *mcp.CallToolRequest, in se
 				add(r)
 			}
 		}
-		if hits, err := e.db.SearchSymbolsFTS(ctx, query, limit); err == nil {
+		if hits, err := e.db.SearchSymbolsFTSOnBranch(ctx, e.branch.ID, query, limit); err == nil {
 			for _, h := range hits {
 				add(h.SymbolTrieRow)
 			}
@@ -396,6 +555,19 @@ func (e *engine) toolSearch(ctx context.Context, req *mcp.CallToolRequest, in se
 			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
+		litTerms := compiler.DetectLiteralTerms(query)
+		if len(rows) == 0 || len(litTerms) > 0 {
+			if len(litTerms) == 0 {
+				litTerms = []string{query}
+			}
+			if gh := compiler.SmartGrep(ctx, e.repoRoot, litTerms, 10); len(gh) > 0 {
+				sb.WriteString("Exact text (grep fallback):\n")
+				for _, h := range gh {
+					fmt.Fprintf(&sb, "  %s:%d  %s\n", h.Path, h.Line, h.Snippet)
+				}
+				sb.WriteString("\n")
+			}
+		}
 	}
 
 	if scope == "memory" || scope == "all" {
@@ -573,6 +745,11 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 	fmt.Fprintf(&sb, "frameworks: %v\n", p["frameworks"])
 	fmt.Fprintf(&sb, "files: %v · symbols: %v · edges: %v\n", p["total_files"], p["total_symbols"], p["total_edges"])
 	fmt.Fprintf(&sb, "adrs: %v · wiki_docs: %v\n", p["adr_count"], p["wiki_doc_count"])
+	if wiki.NeedsBootstrap(e.repoRoot) {
+		fmt.Fprintf(&sb, "wiki_bootstrap: pending (call cos_wiki README.md for one-time bootstrap steps)\n")
+	} else {
+		fmt.Fprintf(&sb, "wiki_bootstrap: complete\n")
+	}
 	return textResult(strings.TrimRight(sb.String(), "\n")), nil, nil
 }
 
@@ -602,10 +779,63 @@ func (e *engine) toolWiki(ctx context.Context, req *mcp.CallToolRequest, in wiki
 		return errorResult("wiki page not found: " + page + " (run cos sync or read README.md)"), nil, nil
 	}
 	text := string(b)
+	if strings.HasPrefix(page, "modules/") && strings.HasSuffix(page, ".md") {
+		slug := strings.TrimSuffix(strings.TrimPrefix(page, "modules/"), ".md")
+		if summary, updated, ok := wiki.LoadModuleSummary(e.repoRoot, slug); ok {
+			text += "\n\n---\n## AI Summary\n" + summary
+			if updated != "" {
+				text += "\n\n_Last AI update: " + updated + "_"
+			}
+			text += "\n"
+		} else {
+			text += "\n\n---\n_" + wiki.FormatWikiStaleness(e.repoRoot) + "_\n"
+		}
+	}
+	if (page == "README.md" || page == "index.md") && wiki.NeedsBootstrap(e.repoRoot) {
+		text += wiki.BootstrapInstructions(e.repoRoot)
+	}
 	if len(text) > 16*1024 {
 		text = text[:16*1024] + "\n... [trimmed]"
 	}
 	return textResult(text), nil, nil
+}
+
+// ----- cos_save_wiki_summary -----
+
+func (e *engine) toolSaveWikiSummary(ctx context.Context, req *mcp.CallToolRequest, in saveWikiSummaryInput) (*mcp.CallToolResult, any, error) {
+	unlock, err := e.lockReady(ctx)
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	defer unlock()
+	mod := strings.TrimSpace(in.Module)
+	sum := strings.TrimSpace(in.Summary)
+	if mod == "" || sum == "" {
+		return errorResult("module and summary are required"), nil, nil
+	}
+	if strings.Contains(mod, "..") || strings.Contains(mod, `\`) {
+		return errorResult("invalid module name"), nil, nil
+	}
+	relPath, err := wiki.SaveModuleSummary(ctx, e.db, e.repoRoot, mod, sum, "mcp", "")
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	return textResult("Saved wiki summary: " + relPath), nil, nil
+}
+
+// ----- cos_save_wiki_page -----
+
+func (e *engine) toolSaveWikiPage(ctx context.Context, req *mcp.CallToolRequest, in saveWikiPageInput) (*mcp.CallToolResult, any, error) {
+	unlock, err := e.lockReady(ctx)
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	defer unlock()
+	relPath, err := wiki.SaveWikiPage(ctx, e.db, e.repoRoot, in.Page, in.Content, "mcp", "")
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	return textResult("Saved wiki page: " + relPath), nil, nil
 }
 
 // ----- helpers -----

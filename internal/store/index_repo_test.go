@@ -82,3 +82,49 @@ func TestSearchSymbolsFTSPunctuation(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchSymbolsFTSOnBranch(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	b1, err := db.UpsertBranch(ctx, "b1", "h1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := db.UpsertBranch(ctx, "b2", "h2", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := ParsedFileRecord{
+		Path: "svc.go", Language: "go", ContentHash: "h", SizeBytes: 10, IndexedAt: 1,
+		Symbols: []ParsedSymbolRecord{
+			{LocalIdx: 0, ParentLocalIdx: -1, Name: "SharedName", QualifiedName: "pkg.SharedName", Kind: "function", Signature: "func SharedName()", StartLine: 1, EndLine: 2, BodyHash: "b"},
+		},
+	}
+	if _, err := db.ReplaceParsedFile(ctx, b1, pf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReplaceParsedFile(ctx, b2, pf); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped, err := db.SearchSymbolsFTSOnBranch(ctx, b2, "SharedName", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scoped) != 1 {
+		t.Fatalf("expected 1 branch-scoped hit, got %d", len(scoped))
+	}
+	for _, h := range scoped {
+		var br string
+		if err := db.SQL.QueryRow(`SELECT f.branch_id FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`, h.ID).Scan(&br); err != nil {
+			t.Fatal(err)
+		}
+		if br != b2 {
+			t.Fatalf("scoped search returned symbol from branch %s, want %s", br, b2)
+		}
+	}
+	// Unscoped SearchSymbolsFTS keeps legacy cross-branch behavior for existing callers.
+	if all, err := db.SearchSymbolsFTS(ctx, "SharedName", 10); err != nil || len(all) != 2 {
+		t.Fatalf("unscoped SearchSymbolsFTS expected 2 hits, got %d (err=%v)", len(all), err)
+	}
+}

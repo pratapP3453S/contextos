@@ -131,7 +131,7 @@ func runLocalAnswer(ctx context.Context, repo, query string, budget int) (answer
 	// 8. Exact/fuzzy match against structured ProjectKnowledge module card (with diagram!).
 	if hasPK {
 		if mod, ok := findKnowledgeModule(pk, topic); ok {
-			ans, raw := formatModuleKnowledgeAnswer(mod)
+			ans, raw := formatModuleKnowledgeAnswer(repo, mod)
 			return ans, fmt.Sprintf("local · module:%s (0 AI tokens)", mod.Name), raw, nil
 		}
 	}
@@ -428,6 +428,12 @@ func buildProjectOverviewAnswer(repo string, pk wiki.ProjectKnowledge, hasPK boo
 	if len(mods) > 0 {
 		sb.WriteString("\n**Modules:** " + strings.Join(limitStrings(mods, 10), ", "))
 	}
+	if st := wiki.LoadSummaryStatus(repo); st.HasAny && !st.LastAIUpdate.IsZero() {
+		fmt.Fprintf(&sb, "\n**AI wiki:** %d/%d modules · last updated %s (via %s)",
+			st.Summarized, st.TotalModules, st.LastAIUpdate.Local().Format("2006-01-02 15:04:05"), st.Provider)
+	} else {
+		sb.WriteString("\n**AI wiki:** " + wiki.FormatWikiStaleness(repo))
+	}
 	sb.WriteString("\n\n_Ask `explain <module>`, `how to run`, or `/wiki`. Add `/ai-provider` or `/mcp` for deep AI help._")
 
 	var raw strings.Builder
@@ -473,14 +479,19 @@ func renderProjectFlowDiagram(pk wiki.ProjectKnowledge, hasPK bool) string {
 	return ""
 }
 
-func formatModuleKnowledgeAnswer(mod wiki.ModuleKnowledge) (string, string) {
+func formatModuleKnowledgeAnswer(repo string, mod wiki.ModuleKnowledge) (string, string) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "**%s** (%d file(s)", mod.Name, mod.FileCount)
 	if len(mod.Roles) > 0 {
 		sb.WriteString(" · " + strings.Join(mod.Roles, ", "))
 	}
 	sb.WriteString(")\n")
-	if strings.TrimSpace(mod.Description) != "" {
+	if aiSummary, updated, ok := wiki.LoadModuleSummary(repo, mod.Slug); ok {
+		sb.WriteString("\n" + aiSummary + "\n")
+		if updated != "" {
+			fmt.Fprintf(&sb, "\n_Last AI wiki update: %s_\n", updated)
+		}
+	} else if strings.TrimSpace(mod.Description) != "" {
 		sb.WriteString("\n" + mod.Description + "\n")
 	}
 

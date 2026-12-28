@@ -302,48 +302,150 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 		return stats, err
 	}
 
-	// 4. README.md — compact LLM Wiki bootstrap & quick router.
+	// 4. decisions.md — auto-rolled-up ADR + commit intent index (preserves AI-authored page).
+	decPath := filepath.Join(wikiDir, "decisions.md")
+	if !isAIPage(decPath) {
+		var dc strings.Builder
+		dc.WriteString("<!-- cos:generated -->\n# Decisions & Commit Intent\n\n")
+		dc.WriteString("> Rolled up automatically from `.cos/memory/` and indexed human `context/` docs.\n\n")
+		adrs := make([]string, 0)
+		intents := make([]string, 0)
+		docs := make([]string, 0)
+		for _, n := range notes {
+			target := ""
+			if n.TargetPath != "" {
+				target = fmt.Sprintf(" (`%s`)", n.TargetPath)
+			}
+			line := fmt.Sprintf("- **%s**%s — %s", n.Title, target, oneLineWikiText(n.Body, 160))
+			switch n.NoteKind {
+			case "adr":
+				adrs = append(adrs, line)
+			case "commit_intent":
+				if len(intents) < 25 {
+					intents = append(intents, line)
+				}
+			case "wiki_doc":
+				if len(docs) < 20 {
+					docs = append(docs, fmt.Sprintf("- [%s](../../%s)", n.Title, n.FilePath))
+				}
+			}
+		}
+		if len(adrs) == 0 && len(intents) == 0 && len(docs) == 0 {
+			dc.WriteString("(no decisions or commit intents recorded yet — use `cos_save_decision` or commit with `/commit`)\n")
+		} else {
+			if len(adrs) > 0 {
+				dc.WriteString("## Architecture Decisions (ADRs)\n" + strings.Join(adrs, "\n") + "\n\n")
+			}
+			if len(intents) > 0 {
+				dc.WriteString("## Recent Commit Intents\n" + strings.Join(intents, "\n") + "\n\n")
+			}
+			if len(docs) > 0 {
+				dc.WriteString("## Human Context Docs\n" + strings.Join(docs, "\n") + "\n")
+			}
+		}
+		if err := writePage(decPath, dc.String()); err != nil {
+			return stats, err
+		}
+	}
+
+	// 5. README.md — compact LLM Wiki bootstrap & router modeled on context/README.md.
 	var rd strings.Builder
 	rd.WriteString("<!-- cos:generated -->\n# ContextOS Wiki Router (Auto-Synced)\n\n")
-	rd.WriteString("> Read this first, then load ONLY the module page needed for your task.\n\n")
+	rd.WriteString("> **Read this first. Then read ONLY the page you need.**\n")
+	rd.WriteString("> You are reading a persistent LLM Wiki — not scanning the whole repo from scratch.\n\n")
 	if hasHumanContext {
 		rd.WriteString("**Authoritative human wiki found:** [context/README.md](../../context/README.md) (indexed into `.cos` FTS5, never modified).\n\n")
 	}
-	if len(sm.Patterns) > 0 {
-		fmt.Fprintf(&rd, "- **Architecture:** %s\n", strings.Join(sm.Patterns, ", "))
-	}
-	if len(sm.Frameworks) > 0 {
-		fmt.Fprintf(&rd, "- **Frameworks:** %s\n", strings.Join(sm.Frameworks, ", "))
-	}
-	if len(sm.Workspaces) > 1 {
-		rd.WriteString("- **Workspaces:** ")
-		parts := make([]string, 0, len(sm.Workspaces))
-		for _, ws := range sm.Workspaces {
-			if len(ws.Frameworks) > 0 {
-				parts = append(parts, fmt.Sprintf("`%s` (%s)", ws.Path, strings.Join(ws.Frameworks, ", ")))
-			} else {
-				parts = append(parts, fmt.Sprintf("`%s`", ws.Path))
-			}
+	if len(sm.Patterns) > 0 || len(sm.Frameworks) > 0 {
+		if len(sm.Patterns) > 0 {
+			fmt.Fprintf(&rd, "- **Architecture:** %s\n", strings.Join(sm.Patterns, ", "))
 		}
-		rd.WriteString(strings.Join(parts, " · ") + "\n")
+		if len(sm.Frameworks) > 0 {
+			fmt.Fprintf(&rd, "- **Frameworks:** %s\n", strings.Join(sm.Frameworks, ", "))
+		}
+		if len(sm.Workspaces) > 1 {
+			parts := make([]string, 0, len(sm.Workspaces))
+			for _, ws := range sm.Workspaces {
+				if len(ws.Frameworks) > 0 {
+					parts = append(parts, fmt.Sprintf("`%s` (%s)", ws.Path, strings.Join(ws.Frameworks, ", ")))
+				} else {
+					parts = append(parts, fmt.Sprintf("`%s`", ws.Path))
+				}
+			}
+			rd.WriteString("- **Workspaces:** " + strings.Join(parts, " · ") + "\n")
+		}
+		rd.WriteString("\n")
 	}
-	rd.WriteString("\n## Quick Route\n")
+	rd.WriteString("## Quick Route\n\n")
 	rd.WriteString("| Task | Read |\n| :--- | :--- |\n")
+	rd.WriteString("| Full wiki catalog | [index.md](index.md) |\n")
+	rd.WriteString("| System architecture & request flows | [architecture.md](architecture.md) |\n")
+	rd.WriteString("| Engineering conventions & patterns | [conventions.md](conventions.md) |\n")
+	rd.WriteString("| Decisions & commit \"why\" | [decisions.md](decisions.md) (or `cos why <file>`) |\n")
+	rd.WriteString("| Module plain-English summaries | [summaries/_overview.md](summaries/_overview.md) |\n")
 	rd.WriteString("| Find where something lives | [file-map.md](file-map.md) |\n")
-	rd.WriteString("| Check module imports | [dependencies.md](dependencies.md) |\n")
-	rd.WriteString("| Team decisions & commit \"why\" | `../memory/` (or `cos why <file>`) |\n")
+	rd.WriteString("| Check cross-module imports | [dependencies.md](dependencies.md) |\n")
+	rd.WriteString("| Wiki change log | [log.md](log.md) |\n")
 	if hasHumanContext {
-		rd.WriteString("| Domain/business rules | [context/README.md](../../context/README.md) |\n")
+		rd.WriteString("| Human domain/business rules | [context/README.md](../../context/README.md) |\n")
 	}
-	rd.WriteString("\n## Modules\n")
+	rd.WriteString("\n## Rules for This Knowledge System\n\n")
+	rd.WriteString("1. **Load minimum context** — read only the page needed for the task.\n")
+	rd.WriteString("2. **Update incrementally** — refresh only changed modules/pages via hash checks.\n")
+	rd.WriteString("3. **Capture intent** — keep ADRs, commit \"why\", and flows next to structure.\n")
+	rd.WriteString("4. **Preserve human docs** — never overwrite `context/`; link to it.\n")
+	rd.WriteString("5. **Audit trail** — record sync, bootstrap, and AI updates in [log.md](log.md).\n")
+
+	if scripts := extractProjectScripts(repoRoot); len(scripts) > 0 {
+		rd.WriteString("\n## Common Commands\n\n")
+		rd.WriteString("| Task | Command |\n| :--- | :--- |\n")
+		sKeys := make([]string, 0, len(scripts))
+		for k := range scripts {
+			sKeys = append(sKeys, k)
+		}
+		sort.Strings(sKeys)
+		for i, k := range sKeys {
+			if i >= 12 {
+				break
+			}
+			cmdTxt := strings.ReplaceAll(scripts[k], "|", "/")
+			if len(cmdTxt) > 80 {
+				cmdTxt = cmdTxt[:77] + "…"
+			}
+			fmt.Fprintf(&rd, "| `%s` | `%s` |\n", k, cmdTxt)
+		}
+	}
+
+	if linked := detectLinkedRepos(repoRoot, sm); len(linked) > 0 {
+		rd.WriteString("\n## Linked Repositories\n\n")
+		for _, lr := range linked {
+			fmt.Fprintf(&rd, "- [%s](%s) *(ContextOS wiki)*\n", lr.name, lr.relLink)
+		}
+	}
+
+	rd.WriteString("\n## Modules\n\n")
+	rd.WriteString("| Module | Files | Role | Summary |\n| :--- | ---: | :--- | :--- |\n")
 	for _, m := range modNames {
 		slug := safeSlug(m)
-		fmt.Fprintf(&rd, "- [%s](modules/%s.md) (%d file(s))\n", m, slug, len(modFiles[m]))
+		role := "module"
+		if len(modFiles[m]) > 0 {
+			role = dirRole(sm.RoleMap, modFiles[m][0].Path)
+		}
+		oneLine := "_(pending AI/MCP summary)_"
+		if s, _, ok := LoadModuleSummary(repoRoot, slug); ok {
+			oneLine = firstSentence(s)
+		}
+		oneLine = strings.ReplaceAll(strings.ReplaceAll(oneLine, "|", "/"), "\n", " ")
+		if len(oneLine) > 90 {
+			oneLine = oneLine[:87] + "…"
+		}
+		fmt.Fprintf(&rd, "| [%s](modules/%s.md) | %d | %s | %s |\n", m, slug, len(modFiles[m]), role, oneLine)
 	}
 	if err := writePage(filepath.Join(wikiDir, "README.md"), rd.String()); err != nil {
 		return stats, err
 	}
-	// 5. knowledge.json — compact project manager graph & module card index (0 AI tokens).
+
+	// 6. knowledge.json — compact project manager graph & module card index (0 AI tokens).
 	if changed, kerr := buildAndWriteKnowledge(repoRoot, sm, gd, fileByID, modFiles, symsByFile, modDeps, notes); kerr == nil {
 		if changed {
 			stats.Generated++
@@ -351,7 +453,211 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 			stats.Skipped++
 		}
 	}
+
+	// 6b. Auto-prune orphan AI summaries only when we have a valid non-empty module set.
+	if len(modNames) > 0 {
+		_, _ = PruneWiki(repoRoot)
+	}
+
+	// 6c. Hydrate team-shared .cos/wiki/summaries.json into local summaries/*.md + index.db (0 AI tokens).
+	if h := HydrateSharedSummaries(ctx, db, repoRoot); h > 0 {
+		stats.Generated += h
+	}
+
+	// 7. log.md — append-only audit trail (written before index.md so status stays stable on rerun).
+	logPath := filepath.Join(wikiDir, "log.md")
+	if stats.Generated > 0 {
+		_ = AppendWikiLog(repoRoot, "sync", fmt.Sprintf("modules=%d updated=%d skipped=%d imported_docs=%d", stats.Modules, stats.Generated, stats.Skipped, stats.ImportedDocs))
+	} else if _, err := os.Stat(logPath); os.IsNotExist(err) {
+		_ = AppendWikiLog(repoRoot, "init", fmt.Sprintf("modules=%d structural wiki initialized", stats.Modules))
+	}
+
+	// 8. index.md — central Karpathy catalog listing all wiki pages.
+	if changed, ierr := rebuildWikiIndex(repoRoot, modNames, modFiles); ierr == nil {
+		if changed {
+			stats.Generated++
+		} else {
+			stats.Skipped++
+		}
+	}
 	return stats, nil
+}
+
+type linkedRepo struct {
+	name    string
+	relLink string
+}
+
+// detectLinkedRepos discovers sibling or nested workspace repos that also have
+// a ContextOS wiki so monorepos and backend/frontend pairs cross-link cleanly.
+func detectLinkedRepos(repoRoot string, sm sitemapSnapshot) []linkedRepo {
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return nil
+	}
+	wikiDir := filepath.Join(absRoot, ".cos", "wiki")
+	seen := map[string]bool{}
+	var out []linkedRepo
+	add := func(label, targetReadme string) {
+		absTarget, err := filepath.Abs(targetReadme)
+		if err != nil || seen[absTarget] {
+			return
+		}
+		if fi, serr := os.Stat(absTarget); serr != nil || fi.IsDir() {
+			return
+		}
+		rel, rerr := filepath.Rel(wikiDir, absTarget)
+		if rerr != nil {
+			return
+		}
+		seen[absTarget] = true
+		out = append(out, linkedRepo{name: label, relLink: filepath.ToSlash(rel)})
+	}
+
+	// 1. Sibling repos one level up (e.g. ../frontend alongside ../backend).
+	parent := filepath.Dir(absRoot)
+	if entries, err := os.ReadDir(parent); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			sib := filepath.Join(parent, e.Name())
+			if strings.EqualFold(sib, absRoot) {
+				continue
+			}
+			add(e.Name(), filepath.Join(sib, ".cos", "wiki", "README.md"))
+		}
+	}
+	// 2. Nested workspaces declared in sitemap.json.
+	for _, ws := range sm.Workspaces {
+		if ws.Path == "" || ws.Path == "." {
+			continue
+		}
+		add(ws.Path, filepath.Join(absRoot, filepath.FromSlash(ws.Path), ".cos", "wiki", "README.md"))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+func isAIPage(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(b)), "<!-- cos:ai-page")
+}
+
+func oneLineWikiText(s string, maxLen int) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "), "|", "/")
+	s = strings.TrimSpace(s)
+	if maxLen > 0 && len(s) > maxLen {
+		return s[:maxLen-1] + "…"
+	}
+	return s
+}
+
+// AppendWikiLog appends a single timestamped line to .cos/wiki/log.md (Karpathy log pattern).
+func AppendWikiLog(repoRoot, op, detail string) error {
+	logPath := filepath.Join(repoRoot, ".cos", "wiki", "log.md")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return err
+	}
+	existing, err := os.ReadFile(logPath)
+	var sb strings.Builder
+	if err != nil || len(existing) == 0 {
+		sb.WriteString("# ContextOS Wiki Log\n\n> Append-only history of sync, bootstrap, AI enrichment, MCP writes, and lint checks.\n\n")
+	} else {
+		sb.Write(existing)
+		if !strings.HasSuffix(string(existing), "\n") {
+			sb.WriteByte('\n')
+		}
+	}
+	ts := time.Now().Local().Format("2006-01-02 15:04:05")
+	fmt.Fprintf(&sb, "- [%s] **%s** — %s\n", ts, op, oneLineWikiText(detail, 240))
+	return os.WriteFile(logPath, []byte(sb.String()), 0o644)
+}
+
+// rebuildWikiIndex regenerates .cos/wiki/index.md with 1-line descriptions for every wiki page.
+func rebuildWikiIndex(repoRoot string, modNames []string, modFiles map[string][]store.GraphFile) (bool, error) {
+	wikiDir := filepath.Join(repoRoot, ".cos", "wiki")
+	var sb strings.Builder
+	sb.WriteString("<!-- cos:generated -->\n# ContextOS Wiki Index\n\n")
+
+	sb.WriteString("## Core Knowledge\n")
+	corePages := []struct {
+		file string
+		desc string
+	}{
+		{"README.md", "Router, module table, and commands"},
+		{"architecture.md", "Architecture and data flows"},
+		{"conventions.md", "Repo coding conventions"},
+		{"decisions.md", "ADRs and commit intent"},
+		{"NOW.md", "Current task, progress, blockers, next steps"},
+		{"summaries/_overview.md", "Module domain overview"},
+		{"file-map.md", "Files by architectural role"},
+		{"dependencies.md", "Cross-module imports"},
+		{"log.md", "Wiki change audit log"},
+	}
+	for _, cp := range corePages {
+		full := filepath.Join(wikiDir, filepath.FromSlash(cp.file))
+		if cp.file == "NOW.md" {
+			// Only advertise NOW.md once a handoff state file actually exists.
+			if _, err := os.Stat(full); err != nil {
+				continue
+			}
+		}
+		fmt.Fprintf(&sb, "- [%s](%s) — %s\n", cp.file, cp.file, cp.desc)
+	}
+
+	if entries, err := os.ReadDir(filepath.Join(wikiDir, "concepts")); err == nil {
+		var concepts []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+				concepts = append(concepts, e.Name())
+			}
+		}
+		sort.Strings(concepts)
+		if len(concepts) > 0 {
+			sb.WriteString("\n## Concepts\n")
+			for _, name := range concepts {
+				fmt.Fprintf(&sb, "- [%s](concepts/%s)\n", strings.TrimSuffix(name, ".md"), name)
+			}
+		}
+	}
+
+	if len(modNames) > 0 {
+		sb.WriteString("\n## Modules\n")
+		for _, m := range modNames {
+			slug := safeSlug(m)
+			// Link-only by default: compact router lines keep full index.md small
+			// enough to inject alongside NOW.md and top decisions.
+			if s, _, ok := LoadModuleSummary(repoRoot, slug); ok {
+				if fs := firstSentence(s); fs != "" {
+					fmt.Fprintf(&sb, "- [%s](modules/%s.md) — %s\n", m, slug, oneLineWikiText(fs, 48))
+					continue
+				}
+			}
+			fmt.Fprintf(&sb, "- [%s](modules/%s.md)\n", m, slug)
+		}
+	}
+
+	return writeIfChanged(filepath.Join(wikiDir, "index.md"), sb.String())
+}
+
+// RefreshWikiIndex rebuilds index.md from knowledge.json + on-disk pages (0 tokens).
+func RefreshWikiIndex(repoRoot string) {
+	pk, ok := LoadKnowledge(repoRoot)
+	if !ok {
+		return
+	}
+	var modNames []string
+	modFiles := map[string][]store.GraphFile{}
+	for _, m := range pk.Modules {
+		modNames = append(modNames, m.Name)
+		modFiles[m.Name] = make([]store.GraphFile, m.FileCount)
+	}
+	sort.Strings(modNames)
+	_, _ = rebuildWikiIndex(repoRoot, modNames, modFiles)
 }
 
 func loadSitemap(repoRoot string) sitemapSnapshot {

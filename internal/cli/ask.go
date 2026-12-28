@@ -65,6 +65,8 @@ type AskResult struct {
 	LatencyMs        int64                    `json:"latency_ms"`
 	UsedTokens       int                      `json:"used_tokens"`
 	Budget           int                      `json:"budget"`
+	BaselineTokens   int                      `json:"baseline_tokens,omitempty"`
+	TouchedFiles     int                      `json:"touched_files,omitempty"`
 	SavedPercent     float64                  `json:"saved_percent"`
 	Prompt           string                   `json:"-"`
 	Compiled         *compiler.BuildResult    `json:"-"`
@@ -107,6 +109,13 @@ func newAskCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "print JSON output")
 	cmd.Flags().BoolVar(&opts.Retry, "retry", false, "retry once when a proposed patch fails verification")
 	return cmd
+}
+
+func defaultAskSystemPrompt(query string) string {
+	return "You are ContextOS, a concise coding assistant. Use only the provided context. " +
+		compiler.ResponseStyleHint(query) +
+		" Always put the real repo-relative file path on fenced code blocks (e.g. ```ts path/to/file.ts)." +
+		" When proposing code changes, end with one single line: INTENT: <under 15 words explaining why>."
 }
 
 // RunAsk compiles context, calls the provider, persists the turn and returns
@@ -195,8 +204,33 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 			anchorSummary = anchorSummary[:117] + "…"
 		}
 		emit("search", "done", "Mapped symbols", anchorSummary, 0, packMs)
-		packDetail := fmt.Sprintf("%d / %d tok (%.0f%% saved)", compiled.UsedTokens, compiled.Budget, compiled.SavedPercent)
+		packDetail := compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent)
 		emit("pack", "done", "Packing context", packDetail, compiled.UsedTokens, packMs)
+		if len(compiled.Packed) > 0 {
+			seenF := map[string]bool{}
+			var fLines []string
+			for _, p := range compiled.Packed {
+				ref := p.Candidate.DisplayRef
+				if idx := strings.Index(ref, ":"); idx > 0 {
+					ref = ref[:idx]
+				}
+				if ref == "" || seenF[ref] {
+					continue
+				}
+				seenF[ref] = true
+				mode := p.IncludeMode
+				if mode == "" {
+					mode = "full"
+				}
+				fLines = append(fLines, fmt.Sprintf("%s|%s|%d", ref, mode, p.Tokens))
+				if len(fLines) >= 8 {
+					break
+				}
+			}
+			if len(fLines) > 0 {
+				emit("files", "done", "Context files", strings.Join(fLines, "\n"), len(compiled.Packed), packMs)
+			}
+		}
 		recordStage("pack", "ok", packDetail, packMs)
 	}
 	if textBlocks := attach.FormatRelevantTextBlocks(opts.Attachments, opts.Query); textBlocks != "" {
@@ -209,13 +243,15 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	result.Prompt = compiled.Prompt
 	result.UsedTokens = compiled.UsedTokens
 	result.Budget = compiled.Budget
+	result.BaselineTokens = compiled.BaselineTokens
+	result.TouchedFiles = compiled.TouchedFiles
 	result.SavedPercent = compiled.SavedPercent
 	result.ContextItems = len(compiled.Packed)
-	result.ContextPill = fmt.Sprintf("context: %d items · %d tok · %.0f%% saved", len(compiled.Packed), compiled.UsedTokens, compiled.SavedPercent)
+	result.ContextPill = fmt.Sprintf("context: %d items · %s", len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent))
 
 	if !opts.JSON {
-		fmt.Fprintf(out, "Context: %d items | ~%d tokens (budget %d) | saved ~%.0f%% vs raw files\n",
-			len(compiled.Packed), compiled.UsedTokens, compiled.Budget, compiled.SavedPercent)
+		fmt.Fprintf(out, "Context: %d items | %s (budget %d)\n",
+			len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent), compiled.Budget)
 	}
 	if opts.DryRun {
 		fmt.Fprintln(out, compiled.Prompt)
@@ -242,13 +278,13 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	if opts.ConversationID != "" {
 		if _, gerr := db.GetConversation(ctx, opts.ConversationID); gerr == nil {
 			convID = opts.ConversationID
-			prior, _ = db.LoadRecentMessages(ctx, convID, 6)
+			prior, _ = db.LoadMessagesWithInheritance(ctx, convID, 12)
 		}
 	} else if opts.Continue {
 		list, _ := db.ListConversations(ctx, 1)
 		if len(list) > 0 {
 			convID = list[0].ID
-			prior, _ = db.LoadRecentMessages(ctx, convID, 6)
+			prior, _ = db.LoadMessagesWithInheritance(ctx, convID, 12)
 		}
 	}
 
@@ -308,9 +344,11 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 				cp := compiled
 				result.Compiled = &cp
 				result.UsedTokens = compiled.UsedTokens
+				result.BaselineTokens = compiled.BaselineTokens
+				result.TouchedFiles = compiled.TouchedFiles
 				result.SavedPercent = compiled.SavedPercent
 				result.ContextItems = len(compiled.Packed)
-				result.ContextPill = fmt.Sprintf("context: %d items · %d tok · %.0f%% saved · sharpened", len(compiled.Packed), compiled.UsedTokens, compiled.SavedPercent)
+				result.ContextPill = fmt.Sprintf("context: %d items · %s · sharpened", len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent))
 				emit("enhance", "done", "Sharpened query", strings.Join(eq.Targets, ", "), 0, time.Since(enhStart).Milliseconds())
 				recordStage("enhance", "ok", eq.Query, time.Since(enhStart).Milliseconds())
 			}
@@ -320,6 +358,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	if convID == "" {
 		if opts.ParentConvID != "" {
 			convID, err = db.CreateSubConversation(ctx, opts.ParentConvID, opts.ParentMessageID, opts.AnchorExcerpt, title, branch.ID, provider.Name(), cfg.Model)
+			if err == nil && len(prior) == 0 {
+				prior, _ = db.LoadMessagesWithInheritance(ctx, convID, 12)
+			}
 		} else {
 			convID, err = db.CreateConversation(ctx, store.Conversation{
 				Title:    title,
@@ -340,7 +381,7 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	}
 	msgs = append(msgs, llm.ChatMessage{Role: "user", Content: compiled.Prompt})
 
-	sysPrompt := "You are ContextOS, a concise coding assistant. Use only the provided context and answer clearly. When proposing code changes, end with one single line: INTENT: <under 15 words explaining why>."
+	sysPrompt := defaultAskSystemPrompt(opts.Query)
 	streaming := opts.OnChunk != nil || (!opts.JSON && isTTY())
 	var onChunk llm.StreamFunc
 	if streaming {
@@ -371,19 +412,22 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		}
 	}
 
+	var allBinaryAttachments []llm.Attachment
 	var llmAttachments []llm.Attachment
 	var skippedNotes []string
 	for _, a := range opts.Attachments {
 		if !a.IsBinary() {
 			continue
 		}
+		la := llm.Attachment{Name: a.Name, MIMEType: a.MIMEType, Data: a.Data}
+		allBinaryAttachments = append(allBinaryAttachments, la)
 		if a.Kind == "pdf" && strings.ToLower(provider.Name()) != "gemini" {
 			skippedNotes = append(skippedNotes, fmt.Sprintf("(note: %s PDF inline requires Gemini; skipped binary payload for %s)", a.Name, provider.Name()))
 			continue
 		}
-		llmAttachments = append(llmAttachments, llm.Attachment{Name: a.Name, MIMEType: a.MIMEType, Data: a.Data})
+		llmAttachments = append(llmAttachments, la)
 	}
-	if len(skippedNotes) > 0 && !opts.JSON {
+	if len(skippedNotes) > 0 && !opts.JSON && !useOrch {
 		fmt.Fprintln(out, strings.Join(skippedNotes, "\n"))
 	}
 
@@ -404,6 +448,7 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 			Query:        opts.Query,
 			System:       sysPrompt,
 			Messages:     msgs,
+			Attachments:  allBinaryAttachments,
 			MaxTokens:    2048,
 			ExplicitRole: opts.Role,
 			Profiles:     savedProfiles,
@@ -416,7 +461,12 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		} else {
 			resp.Content = oRes.Answer
 			resp.LatencyMs = time.Since(orchStart).Milliseconds()
+			if oRes.Model != "" {
+				cfg.Model = oRes.Model
+				result.Model = oRes.Model
+			}
 			for _, st := range oRes.Steps {
+				resp.InTokens += st.InTokens
 				resp.OutTokens += st.Tokens
 				emit(st.Role, "done", st.Role, st.Profile+" · "+st.Model, st.Tokens, st.LatencyMs)
 				recordStage(st.Role, "ok", st.Profile+" ("+st.Model+")", st.LatencyMs)
@@ -468,6 +518,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 			AssistantStatus:  "error",
 			AssistantError:   err.Error(),
 		})
+		if !opts.DryRun {
+			_, _ = wiki.UpdateNow(ctx, db, opts.Repo)
+		}
 		return result, err
 	}
 	if streaming && opts.OnChunk == nil {
@@ -519,6 +572,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		return result, err
 	}
 	result.UserMessageID = turn.UserMessageID
+
+	// Maintain handoff state locally after each completed turn (0 AI tokens).
+	_, _ = wiki.UpdateNow(ctx, db, opts.Repo)
 
 	if !opts.JSON {
 		fmt.Fprintf(out, "conv: %s  tokens: in=%d out=%d  latency: %dms\n", convID, resp.InTokens, resp.OutTokens, resp.LatencyMs)

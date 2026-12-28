@@ -126,26 +126,24 @@ func (c *CommitModal) HandleKey(msg tea.KeyPressMsg) string {
 	return ""
 }
 
-// Render renders the responsive checkbox commit modal.
+// Render renders the checkbox commit modal content (framed by RenderModalOverlay).
 func (c *CommitModal) Render(width int, theme string) string {
 	w := LayoutWidth(width)
 	if w > 76 {
 		w = 76
 	}
-	inner := w - 4
-	if inner < 24 {
-		inner = 24
-	}
 	pal := PaletteFor(theme)
 	color := ShouldUseColor(theme)
-	border := styleFor(pal.Primary, color)
+	rule := styleFor(pal.Border, color)
 	muted := styleFor(pal.Muted, color)
+	active := styleFor(pal.Primary, color).Bold(true)
 
-	title := truncate(fmt.Sprintf("Save Point / Commit (%d/%d selected)", len(c.SelectedPaths()), len(c.Files)), inner)
+	title := truncate(fmt.Sprintf("Save Point / Commit (%d/%d selected)", len(c.SelectedPaths()), len(c.Files)), w)
 	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", maxInt(0, w-4-lipglossWidth(title)))+"╮") + "\n")
+	sb.WriteString(active.Render(title) + "\n")
+	sb.WriteString(rule.Render(strings.Repeat("─", w)) + "\n")
 	if len(c.Files) == 0 {
-		sb.WriteString(border.Render("│ ") + padRight("No changed files.", inner) + border.Render(" │") + "\n")
+		sb.WriteString(muted.Render("No changed files.") + "\n")
 	} else {
 		shown := c.Files
 		start := 0
@@ -170,28 +168,32 @@ func (c *CommitModal) Render(width int, theme string) string {
 			if f.Sensitive {
 				warn = " !secret"
 			}
-			line := fmt.Sprintf("%s%s %s%s", ptr, box, f.Path, warn)
-			sb.WriteString(border.Render("│ ") + padRight(truncate(line, inner), inner) + border.Render(" │") + "\n")
+			line := truncate(fmt.Sprintf("%s%s %s%s", ptr, box, f.Path, warn), w)
+			if i == c.Cursor {
+				line = active.Render(line)
+			}
+			sb.WriteString(line + "\n")
 		}
 	}
-	sb.WriteString(border.Render("├"+strings.Repeat("─", w-2)+"┤") + "\n")
-	msgVal := c.Message
+	sb.WriteString(rule.Render(strings.Repeat("─", w)) + "\n")
+	valW := maxInt(w-13, 10)
+	msgVal := truncate(c.Message, valW)
 	if c.EditField == "message" {
-		msgVal = c.EditBuf + "▏"
+		msgVal = active.Render("[" + truncate(c.EditBuf, maxInt(valW-3, 6)) + "▏]")
 	}
-	intVal := c.Intent
+	intVal := strings.ReplaceAll(c.Intent, "\n", " · ")
 	if c.EditField == "intent" {
-		intVal = c.EditBuf + "▏"
-	}
-	if intVal == "" {
+		intVal = active.Render("[" + truncate(strings.ReplaceAll(c.EditBuf, "\n", " · "), maxInt(valW-3, 6)) + "▏]")
+	} else if intVal == "" {
 		intVal = "(none — press i to add)"
+	} else {
+		intVal = truncate(intVal, valW)
 	}
-	sb.WriteString(border.Render("│ ") + padRight(truncate("Message [m]: "+msgVal, inner), inner) + border.Render(" │") + "\n")
-	sb.WriteString(border.Render("│ ") + padRight(truncate("Intent  [i]: "+strings.ReplaceAll(intVal, "\n", " · "), inner), inner) + border.Render(" │") + "\n")
+	sb.WriteString("Message [m]: " + msgVal + "\n")
+	sb.WriteString("Intent  [i]: " + intVal + "\n")
 	if c.ErrMsg != "" {
-		sb.WriteString(border.Render("│ ") + padRight(truncate("error: "+c.ErrMsg, inner), inner) + border.Render(" │") + "\n")
+		sb.WriteString(styleFor(pal.Error, color).Render(truncate("error: "+c.ErrMsg, w)) + "\n")
 	}
-	sb.WriteString(border.Render("╰"+strings.Repeat("─", w-2)+"╯") + "\n")
-	sb.WriteString(muted.Render(truncate("↑/↓ move · space toggle · a all safe · m msg · i intent · enter commit · esc cancel", w)))
+	sb.WriteString("\n" + muted.Render(truncate("↑/↓ move · space toggle · a all safe · m msg · i intent · enter commit · esc cancel", w)))
 	return sb.String()
 }

@@ -107,6 +107,102 @@ func TestChatSearchPunctuationSafety(t *testing.T) {
 	}
 }
 
+func TestLoadMessagesWithInheritance(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	branchID, _ := db.UpsertBranch(ctx, "main", "abc", true)
+
+	rootID, err := db.CreateConversation(ctx, Conversation{
+		Title: "pg_class", BranchID: branchID, Model: "mock", Provider: "mock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, _ := db.SaveTurnWithIDs(ctx, SaveTurnInput{ConversationID: rootID, UserContent: "Q1 pg_class", AssistantContent: "A1 pg_class"})
+	t2, _ := db.SaveTurnWithIDs(ctx, SaveTurnInput{ConversationID: rootID, UserContent: "Q2 vacuum", AssistantContent: "A2 vacuum"})
+	_, _ = db.SaveTurnWithIDs(ctx, SaveTurnInput{ConversationID: rootID, UserContent: "Q3 later main", AssistantContent: "A3 later main"})
+	_ = t1
+
+	// Sub-chat branched from Q2 (must inherit Q1,A1,Q2,A2 and exclude Q3,A3).
+	subID, err := db.CreateSubConversation(ctx, rootID, t2.UserMessageID, "Q2 vacuum", "vacuum deep dive", branchID, "mock", "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1, _ := db.SaveTurnWithIDs(ctx, SaveTurnInput{ConversationID: subID, UserContent: "SQ1 frozen flag", AssistantContent: "SA1 frozen flag"})
+
+	got, err := db.LoadMessagesWithInheritance(ctx, subID, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 6 {
+		t.Fatalf("sub-chat inherited len=%d, want 6 (Q1,A1,Q2,A2,SQ1,SA1): %+v", len(got), got)
+	}
+	for _, m := range got {
+		if m.Content == "Q3 later main" || m.Content == "A3 later main" {
+			t.Fatalf("sub-chat must not inherit turns after branch point: %+v", got)
+		}
+	}
+
+	// Nested grandchild sub-chat branched from SQ1.
+	grandID, err := db.CreateSubConversation(ctx, subID, st1.UserMessageID, "SQ1 frozen flag", "txid wraparound", branchID, "mock", "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.SaveTurnWithIDs(ctx, SaveTurnInput{ConversationID: grandID, UserContent: "GQ1 wraparound", AssistantContent: "GA1 wraparound"})
+
+	grandMsgs, err := db.LoadMessagesWithInheritance(ctx, grandID, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grandMsgs) != 8 {
+		t.Fatalf("grandchild inherited len=%d, want 8: %+v", len(grandMsgs), grandMsgs)
+	}
+	if grandMsgs[0].Content != "Q1 pg_class" || grandMsgs[len(grandMsgs)-1].Content != "GA1 wraparound" {
+		t.Fatalf("unexpected grandchild chain bounds: first=%q last=%q", grandMsgs[0].Content, grandMsgs[len(grandMsgs)-1].Content)
+	}
+
+	ids, err := db.ListUserMessageIDs(ctx, rootID)
+	if err != nil || len(ids) != 3 || ids[1] != t2.UserMessageID {
+		t.Fatalf("ListUserMessageIDs = %+v, err=%v", ids, err)
+	}
+}
+
+func TestGetMessageInfoAndDeleteTurn(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	branchID, _ := db.UpsertBranch(ctx, "main", "abc", true)
+	convID, _ := db.CreateConversation(ctx, Conversation{Title: "info test", BranchID: branchID, Model: "mock", Provider: "mock"})
+	t1, _ := db.SaveTurnWithIDs(ctx, SaveTurnInput{
+		ConversationID: convID, UserContent: "first q", AssistantContent: "first a",
+		AssistantModel: "m1", InTokens: 10, OutTokens: 5, LatencyMs: 42,
+	})
+	t2, _ := db.SaveTurnWithIDs(ctx, SaveTurnInput{
+		ConversationID: convID, UserContent: "second q", AssistantContent: "second a",
+		AssistantModel: "m2", InTokens: 20, OutTokens: 10, LatencyMs: 88,
+	})
+	_, _ = db.CreateSubConversation(ctx, convID, t1.UserMessageID, "first q", "sub1", branchID, "mock", "mock")
+
+	info, err := db.GetMessageInfo(ctx, t1.UserMessageID)
+	if err != nil {
+		t.Fatalf("GetMessageInfo: %v", err)
+	}
+	if info.Model != "m1" || info.InTokens != 10 || info.OutTokens != 5 || info.LatencyMs != 42 || info.SubChats != 1 {
+		t.Fatalf("unexpected MessageInfo: %+v", info)
+	}
+
+	if err := db.DeleteTurn(ctx, convID, t1.UserMessageID); err != nil {
+		t.Fatalf("DeleteTurn: %v", err)
+	}
+	msgs, _ := db.ListMessages(ctx, convID)
+	if len(msgs) != 2 || msgs[0].ID != t2.UserMessageID {
+		t.Fatalf("expected only second turn remaining, got: %+v", msgs)
+	}
+	conv, _ := db.GetConversation(ctx, convID)
+	if conv.TotalInTokens != 20 || conv.TotalOutTokens != 10 {
+		t.Fatalf("expected totals decremented to 20/10, got %d/%d", conv.TotalInTokens, conv.TotalOutTokens)
+	}
+}
+
 func TestChatMigrationV1ToV2(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "v1.db")
 	raw, err := sql.Open("sqlite", dbPath)

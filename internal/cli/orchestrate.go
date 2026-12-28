@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/pratapP3453S/contextos/internal/compiler"
 	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/llm"
 	"github.com/pratapP3453S/contextos/internal/orchestrator"
@@ -38,11 +40,35 @@ func newOrchestrateCmd() *cobra.Command {
 	return cmd
 }
 
-func runOrchestrate(ctx context.Context, repo, query, role, mode string, parallel bool, out io.Writer) error {
-	if ctx == nil {
-		ctx = context.Background()
+// compileOrchestrateContext builds the system prompt and budgeted code/briefing
+// context for orchestrated and parallel-lane runs, falling back to the raw query
+// when the repo is not yet indexed.
+func compileOrchestrateContext(ctx context.Context, repo, query string) (string, string) {
+	sysPrompt := defaultAskSystemPrompt(query)
+	if strings.TrimSpace(repo) == "" {
+		return sysPrompt, query
 	}
-	_ = repo
+	budget := 8000
+	if cfg, err := config.Load(filepath.Join(repo, ".cos")); err == nil && cfg.TokenBudget > 0 {
+		budget = cfg.TokenBudget
+	}
+	db, err := openDB(repo)
+	if err != nil {
+		return sysPrompt, query
+	}
+	defer db.Close()
+	branch, err := currentBranchOrCreate(ctx, db)
+	if err != nil {
+		return sysPrompt, query
+	}
+	compiled, err := compiler.BuildContext(ctx, db, repo, branch.ID, query, budget)
+	if err != nil || strings.TrimSpace(compiled.Prompt) == "" {
+		return sysPrompt, query
+	}
+	return sysPrompt, compiled.Prompt
+}
+
+func runOrchestrate(ctx context.Context, repo, query, role, mode string, parallel bool, out io.Writer) error {
 	s, err := config.NewProviderStore(nil)
 	if err != nil {
 		return err
@@ -62,6 +88,18 @@ func runOrchestrate(ctx context.Context, repo, query, role, mode string, paralle
 		}
 		return llm.NewProviderFromProfile(p, secret)
 	}
+	return runOrchestrateWith(ctx, repo, query, role, mode, parallel, profiles, factory, out)
+}
+
+func runOrchestrateWith(ctx context.Context, repo, query, role, mode string, parallel bool, profiles []config.ProviderProfile, factory orchestrator.ProviderFactory, out io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(profiles) == 0 {
+		return fmt.Errorf("no provider profiles saved; run 'cos providers' setup first")
+	}
+	sysPrompt, prompt := compileOrchestrateContext(ctx, repo, query)
+	msgs := []llm.ChatMessage{{Role: "user", Content: prompt}}
 
 	if parallel {
 		if len(profiles) < 2 {
@@ -74,7 +112,8 @@ func runOrchestrate(ctx context.Context, repo, query, role, mode string, paralle
 		}
 		lr, err := orchestrator.RunParallelLanes(ctx, lProf, rProf, config.ProviderProfile{}, orchestrator.Request{
 			Query:    query,
-			Messages: []llm.ChatMessage{{Role: "user", Content: query}},
+			System:   sysPrompt,
+			Messages: msgs,
 			Factory:  factory,
 		}, nil)
 		if err != nil {
@@ -92,8 +131,9 @@ func runOrchestrate(ctx context.Context, repo, query, role, mode string, paralle
 
 	res, err := orchestrator.RunOrchestrated(ctx, orchestrator.Request{
 		Query:        query,
+		System:       sysPrompt,
 		ExplicitRole: role,
-		Messages:     []llm.ChatMessage{{Role: "user", Content: query}},
+		Messages:     msgs,
 		Profiles:     profiles,
 		Factory:      factory,
 		Mode:         mode,

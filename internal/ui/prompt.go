@@ -370,16 +370,5 @@ func (m ChoiceModal) Render(width int, theme string) string {
 		hint = "↑/↓ move · space toggle · enter confirm · esc cancel"
 	}
 	lines = append(lines, "", styleFor(pal.Muted, useColor).Render(truncate(hint, inner)))
-
-	body := strings.Join(lines, "\n")
-	if !useColor {
-		return "╭─ " + truncate(m.Title, inner) + " ─╮\n" + body + "\n╰" + strings.Repeat("─", maxInt(w-2, 4)) + "╯"
-	}
-	return lipgloss.NewStyle().
-		Width(w-2).
-		Padding(0, 1).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.Surface)).
-		Render(body)
+	return strings.Join(lines, "\n")
 }

@@ -75,8 +75,11 @@ func (s *SettingsModal) HandleKey(msg tea.KeyPressMsg) string {
 		case "esc":
 			s.Editing = false
 			s.EditBuf = ""
+			s.Notice = "Edit cancelled"
 		case "backspace":
 			s.EditBuf = dropLastRune(s.EditBuf)
+		case "ctrl+u":
+			s.EditBuf = ""
 		case "enter":
 			if err := s.applyEditField(); err != nil {
 				s.ErrMsg = err.Error()
@@ -84,10 +87,15 @@ func (s *SettingsModal) HandleKey(msg tea.KeyPressMsg) string {
 			}
 			s.Editing = false
 			s.EditBuf = ""
-			s.Dirty = true
-			s.Notice = "Updated (press s to save)"
+			s.Dirty = false
+			s.Notice = "Saved " + s.activeFieldLabel()
+			return "save"
 		default:
 			if text != "" {
+				if s.isNumericEditField() && !isDigitsOnly(text) {
+					s.Notice = "Digits only (Enter save · Esc cancel)"
+					return ""
+				}
 				s.EditBuf += text
 			}
 		}
@@ -175,8 +183,20 @@ func (s *SettingsModal) activateSection() string {
 	switch SettingsSections[s.Section] {
 	case "AI & API Keys":
 		return "open_providers"
+	case "Profile":
+		s.FocusRight = true
+		s.FieldIdx = 0
+		s.Editing = true
+		s.EditBuf = s.Cfg.UserName
+		s.Notice = "Editing Display name — Enter save · Esc cancel"
+		return ""
 	case "Orchestrator":
-		if !s.FocusRight || s.FieldIdx == 0 {
+		if !s.FocusRight {
+			s.FocusRight = true
+			s.Notice = "↑/↓ pick role · Enter toggle/cycle"
+			return ""
+		}
+		if s.FieldIdx == 0 {
 			if s.OrchMode == "auto" {
 				s.OrchMode = "off"
 			} else {
@@ -197,48 +217,95 @@ func (s *SettingsModal) activateSection() string {
 		s.cycleProfileForRole(role)
 		return "orch_role_save"
 	case "Theme":
+		if !s.FocusRight {
+			s.FocusRight = true
+			s.Notice = "↑/↓ pick theme · Enter apply & save"
+			return ""
+		}
 		themes := []string{"auto", "dark", "light", "plain"}
 		if s.FieldIdx >= 0 && s.FieldIdx < len(themes) {
 			s.Cfg.Theme = themes[s.FieldIdx]
-			s.Dirty = true
-			s.Notice = "Theme: " + s.Cfg.Theme + " (press s to save)"
+			s.Dirty = false
+			s.Notice = "Saved theme: " + s.Cfg.Theme
+			return "save"
 		}
 		return ""
-	case "Profile":
-		s.Editing = true
-		s.EditBuf = s.Cfg.UserName
-		return ""
 	case "Verify & Limits":
+		if !s.FocusRight {
+			s.FocusRight = true
+			s.Notice = "↑/↓ pick field · Enter edit/toggle"
+			return ""
+		}
 		switch s.FieldIdx {
 		case 0:
 			s.Editing = true
 			s.EditBuf = strconv.Itoa(s.Cfg.TokenBudget)
+			s.Notice = "Editing Token budget — digits only · ctrl+u clear · Enter save"
 		case 1:
 			s.Editing = true
 			s.EditBuf = strconv.Itoa(s.Cfg.MaxReverify)
+			s.Notice = "Editing Max reverify (0..5) — ctrl+u clear · Enter save"
 		case 2:
 			s.Editing = true
 			s.EditBuf = strconv.Itoa(s.Cfg.SendGraceMs)
+			s.Notice = "Editing Send grace bar (ms) — ctrl+u clear · Enter save"
 		case 3:
-			if s.Cfg.PromptEnhancer == "auto" {
-				s.Cfg.PromptEnhancer = "off"
-			} else {
+			if s.Cfg.PromptEnhancer == "off" {
 				s.Cfg.PromptEnhancer = "auto"
+			} else {
+				s.Cfg.PromptEnhancer = "off"
 			}
-			s.Dirty = true
-			s.Notice = "Prompt enhancer: " + s.Cfg.PromptEnhancer
+			s.Dirty = false
+			s.Notice = "Saved Prompt enhancer: " + s.Cfg.PromptEnhancer
+			return "save"
 		case 4:
 			s.Cfg.SemanticVerify = !s.Cfg.SemanticVerify
-			s.Dirty = true
-			s.Notice = fmt.Sprintf("Semantic verify: %v", s.Cfg.SemanticVerify)
+			s.Dirty = false
+			s.Notice = fmt.Sprintf("Saved Semantic verify: %t", s.Cfg.SemanticVerify)
+			return "save"
 		}
 		return ""
 	case "Chat History":
+		if !s.FocusRight {
+			s.FocusRight = true
+			s.Notice = "↑/↓ select · Enter jump · x delete"
+			return ""
+		}
 		if s.HistIdx >= 0 && s.HistIdx < len(s.History) {
 			return "jump_chat:" + s.History[s.HistIdx].ID
 		}
 	}
 	return ""
+}
+
+func (s *SettingsModal) isNumericEditField() bool {
+	return SettingsSections[s.Section] == "Verify & Limits" && s.FieldIdx >= 0 && s.FieldIdx <= 2
+}
+
+func (s *SettingsModal) activeFieldLabel() string {
+	if SettingsSections[s.Section] == "Profile" {
+		return "Display name"
+	}
+	if SettingsSections[s.Section] == "Verify & Limits" {
+		switch s.FieldIdx {
+		case 0:
+			return "Token budget"
+		case 1:
+			return "Max reverify"
+		case 2:
+			return "Send grace bar"
+		}
+	}
+	return "setting"
+}
+
+func isDigitsOnly(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *SettingsModal) applyEditField() error {
@@ -272,134 +339,157 @@ func (s *SettingsModal) applyEditField() error {
 	return nil
 }
 
-// Render draws the responsive split Settings modal (left sidebar + right detail panel).
+// Render draws the responsive split Settings content (framed by RenderModalOverlay).
 func (s *SettingsModal) Render(width int, theme string) string {
 	w := LayoutWidth(width)
 	if w < 44 {
 		w = 44
 	}
+	if s.HistIdx >= len(s.History) {
+		s.HistIdx = maxInt(len(s.History)-1, 0)
+	}
 	pal := PaletteFor(theme)
 	color := ShouldUseColor(theme)
-	border := styleFor(pal.Primary, color)
+	rule := styleFor(pal.Border, color)
 	muted := styleFor(pal.Muted, color)
 	active := styleFor(pal.Primary, color).Bold(true)
-
-	title := "Settings"
-	inner := w - 4
-	if inner < 24 {
-		inner = 24
-	}
-	detailLines := s.renderDetail(inner)
+	softActive := styleFor(pal.Primary, color)
 
 	if w < 80 {
-		// Stacked narrow layout: compact category bar above detail panel.
+		detailLines := s.renderDetail(w, pal, color)
 		var sb strings.Builder
-			sb.WriteString(border.Render("╭─ "+truncate(title, inner)+" "+strings.Repeat("─", maxInt(0, w-4-lipglossWidth(truncate(title, inner))))+"╮") + "\n")
 		cur := SettingsSections[s.Section]
-		nav := fmt.Sprintf("[%d/%d] %s  (↑/↓ section · tab panel)", s.Section+1, len(SettingsSections), cur)
-		sb.WriteString(border.Render("│ ") + active.Render(padRight(truncate(nav, inner), inner)) + border.Render(" │") + "\n")
-		sb.WriteString(border.Render("├" + strings.Repeat("─", w-2) + "┤\n"))
+		nav := fmt.Sprintf("Settings · [%d/%d] %s  (↑/↓ section · tab panel)", s.Section+1, len(SettingsSections), cur)
+		sb.WriteString(active.Render(truncate(nav, w)) + "\n")
+		sb.WriteString(rule.Render(strings.Repeat("─", w)) + "\n")
 		for _, dl := range detailLines {
-			sb.WriteString(border.Render("│ ") + padRight(truncate(dl, inner), inner) + border.Render(" │") + "\n")
+			sb.WriteString(dl + "\n")
 		}
-		sb.WriteString(s.renderFooterLine(w, inner, border, muted))
+		sb.WriteString(s.renderFooterLine(w, rule, muted, pal, color))
 		return sb.String()
 	}
 
-	// Wide split layout: left sidebar (20 cols) + right detail panel.
+	// Wide split layout: borderless left sidebar + subtle vertical divider + right detail panel.
 	leftW := 20
-	rightW := w - leftW - 5 // borders + divider
-	if rightW < 30 {
-		rightW = 30
-	}
-	detailLines = s.renderDetail(rightW)
-	rows := len(SettingsSections)
-	if len(detailLines) > rows {
-		rows = len(detailLines)
-	}
-	if rows < 8 {
-		rows = 8
-	}
-
-	topFill := maxInt(0, w-len(title)-17)
-	var sb strings.Builder
-	sb.WriteString(border.Render("╭─ "+title+" "+strings.Repeat("─", topFill)+" [esc] close ─╮") + "\n")
-	for i := 0; i < rows; i++ {
-		var left string
-		if i < len(SettingsSections) {
-			name := SettingsSections[i]
-			if i == s.Section {
-				left = active.Render(padRight(truncate("▸ "+name, leftW), leftW))
+	rightW := maxInt(w-leftW-3, 28)
+	leftLines := make([]string, 0, len(SettingsSections)+2)
+	leftLines = append(leftLines,
+		muted.Render(padRight("Settings", leftW)),
+		rule.Render(strings.Repeat("─", leftW)),
+	)
+	for i, name := range SettingsSections {
+		if i == s.Section {
+			if s.FocusRight {
+				leftLines = append(leftLines, softActive.Render(padRight(truncate("· "+name, leftW), leftW)))
 			} else {
-				left = muted.Render(padRight(truncate("  "+name, leftW), leftW))
+				leftLines = append(leftLines, active.Render(padRight(truncate("▸ "+name, leftW), leftW)))
 			}
 		} else {
-			left = strings.Repeat(" ", leftW)
+			leftLines = append(leftLines, muted.Render(padRight(truncate("  "+name, leftW), leftW)))
 		}
-		var right string
-		if i < len(detailLines) {
-			right = padRight(truncate(detailLines[i], rightW), rightW)
-		} else {
-			right = strings.Repeat(" ", rightW)
-		}
-		sb.WriteString(border.Render("│ ") + left + border.Render(" │ ") + right + border.Render(" │") + "\n")
 	}
-	sb.WriteString(s.renderFooterLine(w, inner, border, muted))
+
+	detailLines := s.renderDetail(rightW, pal, color)
+	rows := maxInt(len(leftLines), len(detailLines))
+	if rows < 10 {
+		rows = 10
+	}
+
+	var sb strings.Builder
+	for i := 0; i < rows; i++ {
+		left := strings.Repeat(" ", leftW)
+		if i < len(leftLines) {
+			left = leftLines[i]
+		}
+		right := ""
+		if i < len(detailLines) {
+			right = detailLines[i]
+		}
+		sb.WriteString(left + rule.Render(" │ ") + right + "\n")
+	}
+	sb.WriteString(s.renderFooterLine(w, rule, muted, pal, color))
 	return sb.String()
 }
 
-func (s *SettingsModal) renderFooterLine(w, inner int, border, muted interface{ Render(...string) string }) string {
+func (s *SettingsModal) renderFooterLine(w int, rule, muted interface{ Render(...string) string }, pal Palette, color bool) string {
 	var sb strings.Builder
+	sb.WriteString(rule.Render(strings.Repeat("─", w)) + "\n")
 	if s.ErrMsg != "" {
-		sb.WriteString(border.Render("│ ") + padRight(truncate("error: "+s.ErrMsg, inner), inner) + border.Render(" │") + "\n")
+		sb.WriteString(styleFor(pal.Error, color).Render(truncate("! "+s.ErrMsg, w)) + "\n")
 	} else if s.Notice != "" {
-		sb.WriteString(border.Render("│ ") + muted.Render(padRight(truncate(s.Notice, inner), inner)) + border.Render(" │") + "\n")
+		sb.WriteString(muted.Render(truncate(s.Notice, w)) + "\n")
+	} else if s.Editing {
+		sb.WriteString(muted.Render(truncate("Editing · ctrl+u clear · enter save · esc cancel", w)) + "\n")
 	}
-	foot := "↑/↓ move · tab panel · enter edit · s save · x delete · esc close"
-	sb.WriteString(border.Render("╰" + strings.Repeat("─", w-2) + "╯\n"))
+	foot := "↑/↓ move · tab/→ panel · enter edit & save · ctrl+u clear · s save · x delete"
 	sb.WriteString(muted.Render(truncate(foot, w)))
 	return sb.String()
 }
 
-func (s *SettingsModal) renderDetail(maxW int) []string {
+func (s *SettingsModal) renderDetail(maxW int, pal Palette, color bool) []string {
 	cur := SettingsSections[s.Section]
-	lines := []string{cur, strings.Repeat("─", minInt(len(cur)+12, maxW))}
+	rule := styleFor(pal.Border, color)
+	muted := styleFor(pal.Muted, color)
+	active := styleFor(pal.Primary, color).Bold(true)
+	title := active.Render(cur)
+	if !s.FocusRight && cur != "General" && cur != "AI & API Keys" {
+		hint := "  (→ or Enter to edit)"
+		if lipglossWidth(cur)+lipglossWidth(hint) <= maxW {
+			title += muted.Render(hint)
+		}
+	}
+	lines := []string{title, rule.Render(strings.Repeat("─", maxW))}
+
+	mark := func(i int) string {
+		if s.FocusRight && s.FieldIdx == i {
+			return "▸ "
+		}
+		return "  "
+	}
+	editVal := func(i int, v string) string {
+		if s.Editing && s.FieldIdx == i {
+			return active.Render("[" + s.EditBuf + "▏]")
+		}
+		return v
+	}
+	rowStyle := func(i int, text string) string {
+		if s.FocusRight && s.FieldIdx == i && !s.Editing {
+			return active.Render(text)
+		}
+		return text
+	}
+
 	switch cur {
 	case "General":
 		lines = append(lines,
-			fmt.Sprintf("Repo:       %s (%s)", s.RepoInfo.Repo, s.RepoInfo.Branch),
-			fmt.Sprintf("Indexed:    %d files · %s", s.RepoInfo.Files, s.RepoInfo.Languages),
-			fmt.Sprintf("Retention:  %d days", s.Cfg.RetentionDays),
-			fmt.Sprintf("MCP hosts:  %s", joinOrNone(s.MCPHosts)),
-			fmt.Sprintf("Rule files: %s", joinOrNone(s.RuleFiles)),
+			truncate(fmt.Sprintf("Repo:       %s (%s)", s.RepoInfo.Repo, s.RepoInfo.Branch), maxW),
+			truncate(fmt.Sprintf("Indexed:    %d files · %s", s.RepoInfo.Files, s.RepoInfo.Languages), maxW),
+			truncate(fmt.Sprintf("Retention:  %d days", s.Cfg.RetentionDays), maxW),
+			truncate(fmt.Sprintf("MCP hosts:  %s", joinOrNone(s.MCPHosts)), maxW),
+			truncate(fmt.Sprintf("Rule files: %s", joinOrNone(s.RuleFiles)), maxW),
 		)
 	case "Profile":
 		name := s.Cfg.UserName
 		if name == "" {
 			name = "(not set)"
 		}
-		if s.Editing {
-			name = s.EditBuf + "▏"
+		ptr := "  "
+		if s.FocusRight || s.Editing {
+			ptr = "▸ "
 		}
 		lines = append(lines,
-			"▸ Display name: "+name,
-			"  Local mode:   no cloud account required",
-			"  Keys stored:  OS keyring / env var only",
+			rowStyle(0, ptr+"Display name: "+editVal(0, truncate(name, maxInt(maxW-16, 8)))),
+			truncate("  Local mode:   no cloud account required", maxW),
+			truncate("  Keys stored:  OS keyring / env var only", maxW),
 		)
 	case "AI & API Keys":
-		lines = append(lines, fmt.Sprintf("Saved profiles: %d", len(s.Profiles)))
+		lines = append(lines, truncate(fmt.Sprintf("Saved profiles: %d", len(s.Profiles)), maxW))
 		for _, p := range s.Profiles {
-			lines = append(lines, fmt.Sprintf("  • %s (%s / %s) %s", p.Name, p.Provider, p.Model, p.MaskedHint))
+			lines = append(lines, truncate(fmt.Sprintf("  • %s (%s / %s) %s", p.Name, p.Provider, p.Model, p.MaskedHint), maxW))
 		}
-		lines = append(lines, "", "Press Enter to open full key manager.")
+		lines = append(lines, "", muted.Render(truncate("Press Enter to open full key manager.", maxW)))
 	case "Orchestrator":
-		ptr := func(i int) string {
-			if s.FocusRight && s.FieldIdx == i {
-				return "▸ "
-			}
-			return "  "
-		}
-		lines = append(lines, fmt.Sprintf("%sMode: %s  (Enter toggle)", ptr(0), s.OrchMode), "")
+		lines = append(lines, rowStyle(0, truncate(fmt.Sprintf("%sMode: %s  (Enter toggle)", mark(0), s.OrchMode), maxW)), "")
 		for i, r := range orchestrator.ValidRoles {
 			assigned := "(default / local)"
 			for _, p := range s.Profiles {
@@ -410,61 +500,56 @@ func (s *SettingsModal) renderDetail(maxW int) []string {
 					}
 				}
 			}
-			lines = append(lines, fmt.Sprintf("%s%-10s → %s", ptr(i+1), r, assigned))
+			lines = append(lines, rowStyle(i+1, truncate(fmt.Sprintf("%s%-10s → %s", mark(i+1), r, assigned), maxW)))
 		}
 		if len(s.Profiles) > 0 {
-			lines = append(lines, "", "Tab/→ to focus roles · Enter cycles assigned profile")
+			lines = append(lines, "", muted.Render(truncate("Tab/→ to focus roles · Enter cycles assigned profile", maxW)))
 		} else {
-			lines = append(lines, "", "Add keys under AI & API Keys to assign roles.")
+			lines = append(lines, "", muted.Render(truncate("Add keys under AI & API Keys to assign roles.", maxW)))
 		}
 	case "Verify & Limits":
-		mark := func(i int) string {
-			if s.FocusRight && s.FieldIdx == i {
-				return "▸ "
-			}
-			return "  "
-		}
-		editOr := func(i int, v string) string {
-			if s.Editing && s.FieldIdx == i {
-				return s.EditBuf + "▏"
-			}
-			return v
+		enh := s.Cfg.PromptEnhancer
+		if enh == "" {
+			enh = "auto"
 		}
 		lines = append(lines,
-			fmt.Sprintf("%sToken budget:    %s", mark(0), editOr(0, strconv.Itoa(s.Cfg.TokenBudget))),
-			fmt.Sprintf("%sMax reverify:    %s  (0..5)", mark(1), editOr(1, strconv.Itoa(s.Cfg.MaxReverify))),
-			fmt.Sprintf("%sSend grace bar:  %s ms  (0=off)", mark(2), editOr(2, strconv.Itoa(s.Cfg.SendGraceMs))),
-			fmt.Sprintf("%sPrompt enhancer: %s  (auto|off)", mark(3), s.Cfg.PromptEnhancer),
-			fmt.Sprintf("%sSemantic verify: %t", mark(4), s.Cfg.SemanticVerify),
+			rowStyle(0, fmt.Sprintf("%sToken budget:    %s", mark(0), editVal(0, strconv.Itoa(s.Cfg.TokenBudget)))),
+			rowStyle(1, fmt.Sprintf("%sMax reverify:    %s  (0..5)", mark(1), editVal(1, strconv.Itoa(s.Cfg.MaxReverify)))),
+			rowStyle(2, fmt.Sprintf("%sSend grace bar:  %s ms  (0=off)", mark(2), editVal(2, strconv.Itoa(s.Cfg.SendGraceMs)))),
+			rowStyle(3, truncate(fmt.Sprintf("%sPrompt enhancer: %s  (auto|off)", mark(3), enh), maxW)),
+			rowStyle(4, truncate(fmt.Sprintf("%sSemantic verify: %t", mark(4), s.Cfg.SemanticVerify), maxW)),
 		)
+		if s.FocusRight && !s.Editing {
+			lines = append(lines, "", muted.Render(truncate("Enter edits/toggles and saves immediately.", maxW)))
+		}
 	case "Theme":
 		for i, th := range []string{"auto", "dark", "light", "plain"} {
-			ptr := "  "
-			if s.FocusRight && s.FieldIdx == i {
-				ptr = "▸ "
-			}
 			sel := ""
 			if s.Cfg.Theme == th {
 				sel = " (active)"
 			}
-			lines = append(lines, ptr+th+sel)
+			lines = append(lines, rowStyle(i, truncate(mark(i)+th+sel, maxW)))
 		}
 	case "Chat History":
 		if len(s.History) == 0 {
-			lines = append(lines, "(no saved conversations yet)")
+			lines = append(lines, muted.Render("(no saved conversations yet)"))
 		} else {
 			for i, h := range s.History {
 				if i >= 12 {
-					lines = append(lines, fmt.Sprintf("  ... +%d more", len(s.History)-12))
+					lines = append(lines, muted.Render(fmt.Sprintf("  ... +%d more", len(s.History)-12)))
 					break
 				}
 				ptr := "  "
 				if s.FocusRight && i == s.HistIdx {
 					ptr = "▸ "
 				}
-				lines = append(lines, truncate(fmt.Sprintf("%s%s · %d msgs · %d tok", ptr, h.Title, h.Messages, h.Tokens), maxW))
+				line := truncate(fmt.Sprintf("%s%s · %d msgs · %d tok", ptr, h.Title, h.Messages, h.Tokens), maxW)
+				if s.FocusRight && i == s.HistIdx {
+					line = active.Render(line)
+				}
+				lines = append(lines, line)
 			}
-			lines = append(lines, "", "Enter jump · x delete")
+			lines = append(lines, "", muted.Render("Enter jump · x delete"))
 		}
 	}
 	return lines

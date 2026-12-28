@@ -10,6 +10,7 @@ import (
 
 	"github.com/pratapP3453S/contextos/internal/git"
 	"github.com/pratapP3453S/contextos/internal/memory"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 	"github.com/spf13/cobra"
 )
 
@@ -61,7 +62,9 @@ func RunPush(ctx context.Context, opts SmartCommitOptions) error {
 	}
 	codeChanges := false
 	for _, p := range changed {
-		if strings.HasPrefix(p, ".cos/memory/") || sensitiveSet[p] {
+		// .cos/memory and .cos/wiki are local ContextOS knowledge/handoff files
+		// that regenerate after commits; they never trigger a code auto-commit.
+		if strings.HasPrefix(p, ".cos/memory/") || strings.HasPrefix(p, ".cos/wiki/") || sensitiveSet[p] {
 			continue
 		}
 		codeChanges = true
@@ -78,6 +81,7 @@ func RunPush(ctx context.Context, opts SmartCommitOptions) error {
 		if n, serr := memory.SyncDir(ctx, db, cosDir); serr == nil {
 			fmt.Fprintf(out, "Memory notes synced: %d\n", n)
 		}
+		_, _ = wiki.UpdateNow(ctx, db, opts.Repo)
 		db.Close()
 	}
 

@@ -53,7 +53,7 @@ func TestPhase7StatusJSONAndText(t *testing.T) {
 	if strings.Contains(text, "\x1b") {
 		t.Fatalf("plain status contains ANSI: %q", text)
 	}
-	for _, want := range []string{"cos 0.1.0-dev", "Indexed", "Token budget"} {
+	for _, want := range []string{"cos " + Version, "Indexed", "Token budget"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("status text missing %q:\n%s", want, text)
 		}

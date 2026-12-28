@@ -9,8 +9,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Version is the CLI version.
-var Version = "0.1.0-dev"
+// Version is the CLI version (overridden via -ldflags on release builds).
+var Version = "0.1.7-dev"
 
 var repoFlag string
 
@@ -64,6 +64,8 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(newProvidersCmd())
 	root.AddCommand(newGraphCmd())
 	root.AddCommand(newOrchestrateCmd())
+	root.AddCommand(newWikiCmd())
+	root.AddCommand(newHooksCmd())
 	root.AddCommand(newUpdateCmd())
 	return root
 }

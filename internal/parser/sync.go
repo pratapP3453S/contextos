@@ -50,11 +50,18 @@ func SyncRepo(ctx context.Context, db *store.DB, repoRoot, branchID string, cfg 
 		return stats, err
 	}
 
+	// One-time per-branch full re-parse to rebuild call edges that older versions
+	// cascade-deleted when re-indexing their target symbols.
+	markerKey := "calls_edges_v2:" + branchID
+	var marker string
+	_ = db.SQL.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, markerKey).Scan(&marker)
+	forceReparse := marker != "1"
+
 	var jobs []parseJob
 	keep := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		keep[e.RelPath] = true
-		if old, ok := existing[e.RelPath]; ok {
+		if old, ok := existing[e.RelPath]; !forceReparse && ok {
 			src, err := os.ReadFile(e.AbsPath)
 			if err == nil && HashBytes(src) == old.ContentHash && old.Language == e.Language {
 				stats.Skipped++
@@ -126,6 +133,9 @@ func SyncRepo(ctx context.Context, db *store.DB, repoRoot, branchID string, cfg 
 
 	if err := WriteSitemap(ctx, db, repoRoot, branchID, stats.Frameworks); err != nil {
 		return stats, err
+	}
+	if forceReparse {
+		_, _ = db.SQL.ExecContext(ctx, `INSERT OR REPLACE INTO meta(key, value, updated_at) VALUES(?, '1', strftime('%s','now')*1000)`, markerKey)
 	}
 	return stats, nil
 }

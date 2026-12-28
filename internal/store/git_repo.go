@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -34,6 +35,7 @@ type GraphSymbol struct {
 	Name          string
 	QualifiedName string
 	Kind          string
+	StartLine     int
 }
 
 // GraphEdge is a directed edge A -> B (A imports or calls B).
@@ -151,12 +153,17 @@ func (d *DB) ResolveEdges(ctx context.Context, branchID string) (int, error) {
 		fileByPath[f.Path] = f.ID
 	}
 
-	// symbols by name and by file.
+	// symbols by name, by file, and by directory+name (same-package heuristic).
 	symsByName := map[string][]GraphSymbol{}
 	symsByFile := map[int64][]GraphSymbol{}
+	symsByDir := map[string][]GraphSymbol{}
 	for _, s := range gd.Symbols {
 		symsByName[s.Name] = append(symsByName[s.Name], s)
 		symsByFile[s.FileID] = append(symsByFile[s.FileID], s)
+		if f, ok := filesByID[s.FileID]; ok {
+			key := path.Dir(f.Path) + "\x00" + s.Name
+			symsByDir[key] = append(symsByDir[key], s)
+		}
 	}
 
 	// Build srcFile -> imported file IDs (after resolving imports).
@@ -191,39 +198,44 @@ func (d *DB) ResolveEdges(ctx context.Context, branchID string) (int, error) {
 			importTargets[e.SrcFileID][e.DstFileID] = true
 		}
 	}
+	// Sorted slices so multi-package name collisions resolve deterministically.
+	importTargetsSorted := map[int64][]int64{}
+	for srcID, set := range importTargets {
+		for fid := range set {
+			importTargetsSorted[srcID] = append(importTargetsSorted[srcID], fid)
+		}
+		sort.Slice(importTargetsSorted[srcID], func(i, j int) bool { return importTargetsSorted[srcID][i] < importTargetsSorted[srcID][j] })
+	}
 
+	var stale []int64
 	for _, e := range gd.Edges {
 		if !strings.EqualFold(e.Kind, "calls") || e.DstSymbolID != 0 || e.SrcFileID == 0 {
+			continue
+		}
+		srcFile, ok := filesByID[e.SrcFileID]
+		if !ok {
 			continue
 		}
 		name := strings.TrimSpace(e.DstRawName)
 		if name == "" {
 			continue
 		}
-		var dstSym *GraphSymbol
-		// Prefer same file.
-		for i := range symsByFile[e.SrcFileID] {
-			if symsByFile[e.SrcFileID][i].Name == name {
-				dstSym = &symsByFile[e.SrcFileID][i]
-				break
-			}
-		}
-		// Then imported files.
+		// 1. Same file.
+		dstSym := matchSymInFile(symsByFile[e.SrcFileID], name)
+		// 2. Imported files (deterministic order).
 		if dstSym == nil {
-			for fid := range importTargets[e.SrcFileID] {
-				for i := range symsByFile[fid] {
-					if symsByFile[fid][i].Name == name {
-						dstSym = &symsByFile[fid][i]
-						break
-					}
-				}
-				if dstSym != nil {
+			for _, fid := range importTargetsSorted[e.SrcFileID] {
+				if s := matchSymInFile(symsByFile[fid], name); s != nil {
+					dstSym = s
 					break
 				}
 			}
 		}
-		// Fallback: unique symbol with this name anywhere in the branch
-		// (handles same-package files without imports).
+		// 3. Unambiguous symbol in the same directory/package (Go same-package calls have no import edge).
+		if dstSym == nil {
+			dstSym = uniqueSymByName(symsByDir[path.Dir(srcFile.Path)+"\x00"+name])
+		}
+		// 4. Fallback: globally unique symbol name.
 		if dstSym == nil {
 			if cands := symsByName[name]; len(cands) == 1 {
 				c := cands[0]
@@ -235,10 +247,13 @@ func (d *DB) ResolveEdges(ctx context.Context, branchID string) (int, error) {
 			ed.DstSymbolID = dstSym.ID
 			ed.DstFileID = dstSym.FileID
 			updates = append(updates, pending{edge: ed, dstFileID: dstSym.FileID})
+		} else if e.DstFileID != 0 {
+			// Target symbol disappeared: clear stale file link so FileGraph stays accurate.
+			stale = append(stale, e.ID)
 		}
 	}
 
-	if len(updates) == 0 {
+	if len(updates) == 0 && len(stale) == 0 {
 		return 0, nil
 	}
 	err = d.WithTx(ctx, func(tx *sql.Tx) error {
@@ -249,12 +264,53 @@ func (d *DB) ResolveEdges(ctx context.Context, branchID string) (int, error) {
 				return err
 			}
 		}
+		for _, id := range stale {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE edges SET dst_file_id = NULL, dst_symbol_id = NULL WHERE id = ?`, id); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
 	return len(updates), nil
+}
+
+// matchSymInFile finds a symbol by name in a file's symbol list (ordered by ID),
+// preferring callable kinds when both callable and non-callable share a name.
+func matchSymInFile(syms []GraphSymbol, name string) *GraphSymbol {
+	for i := range syms {
+		if syms[i].Name == name && (syms[i].Kind == "function" || syms[i].Kind == "method") {
+			return &syms[i]
+		}
+	}
+	for i := range syms {
+		if syms[i].Name == name {
+			return &syms[i]
+		}
+	}
+	return nil
+}
+
+func uniqueSymByName(cands []GraphSymbol) *GraphSymbol {
+	var onlyCallable *GraphSymbol
+	nCallable := 0
+	for i := range cands {
+		if cands[i].Kind == "function" || cands[i].Kind == "method" {
+			nCallable++
+			onlyCallable = &cands[i]
+		}
+	}
+	if nCallable == 1 {
+		return onlyCallable
+	}
+	if len(cands) == 1 {
+		c := cands[0]
+		return &c
+	}
+	return nil
 }
 
 func nullIfZero(v int64) any {
@@ -283,14 +339,14 @@ func (d *DB) LoadBranchGraph(ctx context.Context, branchID string) (GraphData, e
 	frows.Close()
 
 	srows, err := d.SQL.QueryContext(ctx,
-		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind
+		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line
 		 FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.branch_id = ? ORDER BY s.id`, branchID)
 	if err != nil {
 		return gd, err
 	}
 	for srows.Next() {
 		var s GraphSymbol
-		if err := srows.Scan(&s.ID, &s.FileID, &s.Name, &s.QualifiedName, &s.Kind); err != nil {
+		if err := srows.Scan(&s.ID, &s.FileID, &s.Name, &s.QualifiedName, &s.Kind, &s.StartLine); err != nil {
 			srows.Close()
 			return gd, err
 		}

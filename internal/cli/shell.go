@@ -87,16 +87,17 @@ func runShell(repo string) error {
 	var lastCompiledBudget int
 
 	shellCfg := ui.ShellConfig{
-		RepoRoot:       repo,
-		Banner:         banner,
-		Theme:          cfg.Theme,
-		Model:          cfg.Model,
-		Provider:       cfg.Provider,
-		Budget:         cfg.TokenBudget,
-		SendGraceMs:    cfg.SendGraceMs,
-		SettingsCfg:    cfg,
-		LocalOnly:      localOnly,
-		ProvidersStore: ps,
+		RepoRoot:         repo,
+		Banner:           banner,
+		Theme:            cfg.Theme,
+		Model:            cfg.Model,
+		Provider:         cfg.Provider,
+		Budget:           cfg.TokenBudget,
+		SendGraceMs:      cfg.SendGraceMs,
+		SettingsCfg:      cfg,
+		LocalOnly:        localOnly,
+		EnableTypewriter: true,
+		ProvidersStore:   ps,
 		CheckUpdate: func(ctx context.Context) (string, bool) {
 			tag, ok, err := CheckLatestRelease(ctx, Version)
 			if err != nil {
@@ -106,6 +107,25 @@ func runShell(repo string) error {
 		},
 		OnUpdate: func(ctx context.Context) (string, error) {
 			return RunSelfUpdate(ctx, Version)
+		},
+		OnWikiBuild: func(ctx context.Context, args []string, onProgress func(string)) (string, error) {
+			target := strings.TrimSpace(strings.Join(args, " "))
+			if strings.EqualFold(target, "auto") {
+				if !wiki.NeedsBootstrap(repo) {
+					return "", nil
+				}
+				target = ""
+			}
+			var only []string
+			if target != "" && !strings.EqualFold(target, "all") {
+				only = []string{target}
+			}
+			msg := RunWikiEnrichProgress(ctx, repo, only, 8, false, func(done, max int, mod string) {
+				if onProgress != nil {
+					onProgress(fmt.Sprintf("Enriching wiki %d/%d · %s", done, max, mod))
+				}
+			})
+			return msg, nil
 		},
 		OnSaveSettings: func(newCfg config.Config) error {
 			cfg = newCfg
@@ -164,7 +184,6 @@ func runShell(repo string) error {
 			}
 			cosDir := filepath.Join(repo, ".cos")
 			if db, dbErr := openDB(repo); dbErr == nil {
-				defer db.Close()
 				if intent != "" {
 					_, _ = memory.WriteCommitIntent(ctx, db, cosDir, memory.CommitIntentInput{
 						SHA: sha, Title: msg, Body: intent, TargetPath: files[0], Source: "ai_approved",
@@ -173,9 +192,13 @@ func runShell(repo string) error {
 				if br, berr := db.GetCurrentBranch(ctx); berr == nil {
 					_, _ = wiki.SyncWiki(ctx, db, repo, br.ID)
 				}
+				_ = memory.ClearCommittedIntents(cosDir, files)
+				_, _ = wiki.UpdateNow(ctx, db, repo)
+				db.Close()
+			} else {
+				_ = memory.ClearCommittedIntents(cosDir, files)
 			}
-			_ = memory.ClearCommittedIntents(cosDir, files)
-			return fmt.Sprintf("Committed %s (%d file(s))", shortSHA(sha), len(files)), nil
+			return fmt.Sprintf("Committed %s (%d file(s))\nUpdated .cos/wiki/NOW.md", shortSHA(sha), len(files)), nil
 		},
 		RuleFiles: func() []string {
 			var found []string
@@ -248,10 +271,10 @@ func runShell(repo string) error {
 			}
 			pill := res.ContextPill
 			if pill == "" {
-				pill = fmt.Sprintf("context: %d items · %d tok · %.0f%% saved", res.ContextItems, res.UsedTokens, res.SavedPercent)
+				pill = fmt.Sprintf("context: %d items · %s", res.ContextItems, compiler.FormatSavings(res.UsedTokens, res.BaselineTokens, res.TouchedFiles, res.SavedPercent))
 			}
-			summary := fmt.Sprintf("Worked %.1fs · %d items · %d tok (%.0f%% saved)",
-				time.Since(start).Seconds(), res.ContextItems, res.UsedTokens, res.SavedPercent)
+			summary := fmt.Sprintf("Worked %.1fs · %d items · %s (API in=%d out=%d)",
+				time.Since(start).Seconds(), res.ContextItems, compiler.FormatSavings(res.UsedTokens, res.BaselineTokens, res.TouchedFiles, res.SavedPercent), res.InTokens, res.OutTokens)
 			return ui.AskResponse{
 				ConversationID:   res.ConversationID,
 				UserMessageID:    res.UserMessageID,
@@ -365,6 +388,38 @@ func runShell(repo string) error {
 		MCPInstalled: func() []string {
 			return mcpserver.DetectInstalled(repo)
 		},
+		LoadSidebarKnowledge: func() ui.SidebarKnowledge {
+			sk := ui.SidebarKnowledge{
+				MCPHosts: mcpserver.DetectInstalled(repo),
+			}
+			ws := wiki.LoadSummaryStatus(repo)
+			if ws.Bootstrapped {
+				sk.WikiReady = true
+				summary := fmt.Sprintf("%d/%d", ws.Summarized, ws.TotalModules)
+				if !ws.LastAIUpdate.IsZero() {
+					summary += " · " + ws.LastAIUpdate.Local().Format("Jan 2")
+				}
+				sk.WikiSummary = summary
+			} else if ws.HasAny {
+				sk.WikiSummary = fmt.Sprintf("%d/%d · bootstrap", ws.Summarized, ws.TotalModules)
+			} else {
+				sk.WikiSummary = "pending AI/MCP"
+			}
+			if db, err := openDB(repo); err == nil {
+				if notes, nerr := db.ListMemoryNotes(ctx, 200); nerr == nil {
+					for _, n := range notes {
+						switch n.NoteKind {
+						case "adr":
+							sk.ADRs++
+						case "commit_intent":
+							sk.Intents++
+						}
+					}
+				}
+				db.Close()
+			}
+			return sk
+		},
 		LoadGraph: func() []*ui.GraphNode {
 			db, err := openDB(repo)
 			if err != nil {
@@ -422,7 +477,16 @@ func runShell(repo string) error {
 			}
 			return lines, reasoning, events, true
 		},
-		CreateSubChat: func(parentConvID, anchor, title string) (string, error) {
+		LoadConvUserMsgIDs: func(convID string) []string {
+			db, err := openDB(repo)
+			if err != nil {
+				return nil
+			}
+			defer db.Close()
+			ids, _ := db.ListUserMessageIDs(ctx, convID)
+			return ids
+		},
+		CreateSubChat: func(parentConvID, parentMsgID, anchor, title string) (string, error) {
 			db, err := openDB(repo)
 			if err != nil {
 				return "", err
@@ -435,7 +499,7 @@ func runShell(repo string) error {
 			if err != nil {
 				return "", err
 			}
-			return db.CreateSubConversation(ctx, parentConvID, "", anchor, title, br.ID, cfg.Provider, cfg.Model)
+			return db.CreateSubConversation(ctx, parentConvID, parentMsgID, anchor, title, br.ID, cfg.Provider, cfg.Model)
 		},
 		DeleteConvTree: func(convID string) error {
 			db, err := openDB(repo)
@@ -444,6 +508,32 @@ func runShell(repo string) error {
 			}
 			defer db.Close()
 			return db.DeleteConversationTree(ctx, convID)
+		},
+		DeleteTurn: func(convID, userMsgID string) error {
+			db, err := openDB(repo)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			return db.DeleteTurn(ctx, convID, userMsgID)
+		},
+		LoadMsgInfo: func(userMsgID string) (string, bool) {
+			db, err := openDB(repo)
+			if err != nil {
+				return "", false
+			}
+			defer db.Close()
+			info, err := db.GetMessageInfo(ctx, userMsgID)
+			if err != nil {
+				return "", false
+			}
+			ts := time.UnixMilli(info.CreatedAt).Local().Format("2006-01-02 15:04:05")
+			model := info.Model
+			if model == "" {
+				model = "(unknown)"
+			}
+			return fmt.Sprintf("Message ID: %s\nTurn seq: #%d\nModel: %s\nStatus: %s\nTokens: in=%d out=%d (total %d)\nLatency: %dms\nSub-chats: %d\nCreated: %s",
+				info.UserMsgID, info.Seq, model, info.Status, info.InTokens, info.OutTokens, info.InTokens+info.OutTokens, info.LatencyMs, info.SubChats, ts), true
 		},
 		RunLanes: func(ctx context.Context, query string) (ui.LanePane, ui.LanePane, error) {
 			if ps == nil {
@@ -469,9 +559,11 @@ func runShell(repo string) error {
 				}
 				return llm.NewProviderFromProfile(p, secret)
 			}
+			sysPrompt, prompt := compileOrchestrateContext(ctx, repo, query)
 			lr, err := orchestrator.RunParallelLanes(ctx, lProf, rProf, config.ProviderProfile{}, orchestrator.Request{
 				Query:    query,
-				Messages: []llm.ChatMessage{{Role: "user", Content: query}},
+				System:   sysPrompt,
+				Messages: []llm.ChatMessage{{Role: "user", Content: prompt}},
 				Factory:  factory,
 			}, nil)
 			if err != nil {
@@ -524,11 +616,40 @@ func runShell(repo string) error {
 			case "ext", "clis":
 				return RunExtCLI(ctx, args)
 			case "wiki":
+				if len(args) > 0 {
+					sub := strings.ToLower(args[0])
+					if sub == "status" {
+						return wikiStatusReport(repo), nil
+					}
+					if sub == "lint" {
+						var prefix string
+						if len(args) > 1 && strings.EqualFold(args[1], "fix") {
+							if removed, _ := wiki.PruneWiki(repo); len(removed) > 0 {
+								prefix = "Pruned orphan summaries: " + strings.Join(removed, ", ") + "\n"
+							}
+						}
+						return prefix + wiki.LintWiki(repo).Format(), nil
+					}
+					if sub == "build" || sub == "enrich" {
+						var only []string
+						mod := strings.TrimSpace(strings.Join(args[1:], " "))
+						if mod != "" && !strings.EqualFold(mod, "all") {
+							only = []string{mod}
+						}
+						return RunWikiEnrich(ctx, repo, only, 8, false), nil
+					}
+				}
 				return readWikiPage(repo, target)
+			case "wiki-build":
+				var only []string
+				if target != "" && !strings.EqualFold(target, "all") {
+					only = []string{target}
+				}
+				return RunWikiEnrich(ctx, repo, only, 8, false), nil
 			case "gitignore":
 				entries := args
 				if len(entries) == 0 {
-					entries = []string{".cos/index.db*", ".cos/cache/"}
+					entries = []string{".cos/index.db*", ".cos/cache/", ".cos/wiki/NOW.md"}
 				}
 				return UpdateGitignoreEntries(repo, entries)
 			case "why":
@@ -636,7 +757,13 @@ func runShell(repo string) error {
 			return out
 		},
 	}
-	return ui.RunShell(shellCfg)
+	runErr := ui.RunShell(shellCfg)
+	// Session end: snapshot handoff state into NOW.md locally (0 AI tokens).
+	if db, err := openDB(repo); err == nil {
+		_, _ = wiki.UpdateNow(context.Background(), db, repo)
+		_ = db.Close()
+	}
+	return runErr
 }
 
 func hasUsableKey(cfg config.Config, ps *config.ProviderStore) bool {
@@ -670,17 +797,40 @@ func shellBlast(ctx context.Context, repo, target string) (string, error) {
 		return "", err
 	}
 	cg := graph.Build(gd)
-	fid, path := resolveTargetFile(cg, target)
-	if fid == 0 {
+	bt := graph.ResolveBlastTarget(cg, target)
+	if bt.FileID == 0 && len(bt.SymbolIDs) == 0 {
 		return "", fmt.Errorf("target %q not found", target)
 	}
-	impact := cg.BlastRadius(fid, 3)
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Blast radius for %s:", path)
-	for _, n := range impact {
-		fmt.Fprintf(&sb, "\n  [%d] %s", n.Depth, n.Path)
+	if bt.FileID != 0 {
+		impact := cg.BlastRadius(bt.FileID, 3)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Blast radius for %s:", bt.FilePath)
+		for _, n := range impact {
+			fmt.Fprintf(&sb, "\n  [%d] %s", n.Depth, n.Path)
+		}
+		if len(impact) == 0 {
+			sb.WriteString("\n  (none)")
+		}
+		return sb.String(), nil
 	}
-	if len(impact) == 0 {
+
+	syms, files, fallback := blastSymbolOrFallback(cg, bt, 3)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Blast radius for %s (symbol):", bt.Label)
+	if fallback {
+		sb.WriteString("\n  (no resolved call-edge callers; file-level dependents:)")
+		for _, n := range files {
+			fmt.Fprintf(&sb, "\n  [%d] %s", n.Depth, n.Path)
+		}
+		if len(files) == 0 {
+			sb.WriteString("\n  (none)")
+		}
+		return sb.String(), nil
+	}
+	for _, n := range syms {
+		fmt.Fprintf(&sb, "\n  [%d] %s:%d  %s", n.Depth, n.Path, n.Line, n.Name)
+	}
+	if len(syms) == 0 {
 		sb.WriteString("\n  (none)")
 	}
 	return sb.String(), nil
@@ -700,7 +850,7 @@ func runCompactContextPreview(ctx context.Context, repo, query string, budget in
 	if err != nil {
 		return "", "", err
 	}
-	pill := fmt.Sprintf("context: %d items · %d tok · %.0f%% saved", len(res.Packed), res.UsedTokens, res.SavedPercent)
+	pill := fmt.Sprintf("context: %d items · %s", len(res.Packed), compiler.FormatSavings(res.UsedTokens, res.BaselineTokens, res.TouchedFiles, res.SavedPercent))
 	if len(res.Packed) == 0 {
 		return fmt.Sprintf("No matching context found for **%s**.", query), pill, nil
 	}
@@ -708,7 +858,7 @@ func runCompactContextPreview(ctx context.Context, repo, query string, budget in
 	memCount := 0
 	for _, p := range res.Packed {
 		ref := p.Candidate.DisplayRef
-		if p.Candidate.ItemKind == "memory_note" {
+		if p.Candidate.ItemKind == "memory_note" || p.Candidate.ItemKind == "briefing" {
 			memCount++
 			continue
 		}
@@ -785,7 +935,7 @@ func runLocalBrief(ctx context.Context, repo, query string, budget int) (string,
 	sb.WriteString("\n")
 	sb.WriteString(ui.RenderTokenBar(res.UsedTokens, budget, 80))
 	sb.WriteString("\n\nLocal mode · run /ai-provider to add a key, or /mcp to connect Antigravity / Claude / Cursor.")
-	footer := fmt.Sprintf("context: %d items · %d tok · %.0f%% saved", len(res.Packed), res.UsedTokens, res.SavedPercent)
+	footer := fmt.Sprintf("context: %d items · %s", len(res.Packed), compiler.FormatSavings(res.UsedTokens, res.BaselineTokens, res.TouchedFiles, res.SavedPercent))
 	return sb.String(), footer, nil
 }
 

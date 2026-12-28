@@ -37,8 +37,13 @@ func RunUsageStats(ctx context.Context, repo, extCLI string) (string, error) {
 	convs, _ := db.ListConversations(ctx, 1000)
 
 	var totalIn, totalOut int64
+	var localConvs int
 	byModel := map[string][2]int64{}
 	for _, c := range convs {
+		if c.Provider == "local" || c.Model == "local" {
+			localConvs++
+			continue
+		}
 		totalIn += c.TotalInTokens
 		totalOut += c.TotalOutTokens
 		k := c.Model
@@ -59,8 +64,8 @@ func RunUsageStats(ctx context.Context, repo, extCLI string) (string, error) {
 	fmt.Fprintf(&sb, "  Branch:        %s\n", branch.Name)
 	fmt.Fprintf(&sb, "  Indexed:       %d files · %d symbols · %d edges\n", files, syms, edges)
 	fmt.Fprintf(&sb, "  Memory:        %d ADRs · %d intents · %d wiki docs\n", adrs, intents, wikiDocs)
-	fmt.Fprintf(&sb, "  Conversations: %d\n", len(convs))
-	fmt.Fprintf(&sb, "  Tokens (cos):  in=%d · out=%d · total=%d\n", totalIn, totalOut, totalIn+totalOut)
+	fmt.Fprintf(&sb, "  Conversations: %d (%d zero-token local)\n", len(convs), localConvs)
+	fmt.Fprintf(&sb, "  API billed:    in=%d · out=%d · total=%d (exact provider counts)\n", totalIn, totalOut, totalIn+totalOut)
 	if len(byModel) > 0 {
 		sb.WriteString("  By model:\n")
 		models := make([]string, 0, len(byModel))
