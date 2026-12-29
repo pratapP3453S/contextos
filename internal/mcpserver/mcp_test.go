@@ -3,8 +3,10 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -365,5 +367,52 @@ func TestSlugifyDecisionTitle(t *testing.T) {
 		if _, err := SlugifyDecisionTitle(bad); err == nil {
 			t.Errorf("SlugifyDecisionTitle(%q) should fail", bad)
 		}
+	}
+}
+
+func pathToFileURI(p string) string {
+	slash := filepath.ToSlash(p)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return (&url.URL{Scheme: "file", Path: slash}).String()
+}
+
+func TestMCPServerAutoDetect(t *testing.T) {
+	// Outside any .cos/ repo: server stays passive and reports uninitialized cleanly.
+	emptyDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	session := connectTestServer(t, "")
+	if got := session.InitializeResult().Instructions; got != InstructionsPassive {
+		t.Fatalf("expected passive instructions, got %q", got)
+	}
+	res := callTool(t, session, "cos_status", map[string]any{})
+	if res == nil || !res.IsError || !strings.Contains(resultText(res), "cos init") {
+		t.Fatalf("expected cos init message outside .cos repo, got %+v", res)
+	}
+
+	// Inside an initialized repo (even from a nested subdir): activates automatically via cwd.
+	repo := newTestRepo(t)
+	nested := filepath.Join(repo, "types")
+	if err := os.Chdir(nested); err != nil {
+		t.Fatal(err)
+	}
+	active := connectTestServer(t, "")
+	if got := active.InitializeResult().Instructions; got != Instructions {
+		t.Fatalf("expected active instructions inside .cos repo, got %q", got)
+	}
+	res = callTool(t, active, "cos_status", map[string]any{})
+	if res.IsError || !strings.Contains(resultText(res), "branch:") {
+		t.Fatalf("expected auto-detected cos_status to succeed: err=%v text=%s", res.IsError, resultText(res))
+	}
+
+	// Verify Windows/Unix file URI parsing used by the MCP roots fallback.
+	if got, ok := fileURIToPath(pathToFileURI(repo)); !ok || filepath.Clean(got) != filepath.Clean(repo) {
+		t.Fatalf("fileURIToPath round-trip = (%q, %v), want %q", got, ok, repo)
 	}
 }

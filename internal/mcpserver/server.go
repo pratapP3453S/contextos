@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,37 +30,57 @@ const ServerVersion = "0.1.7"
 // Instructions are sent to MCP clients during initialize.
 const Instructions = "ContextOS (.cos) is active for this repository. Prefer cos_context over blindly searching or reading many files, cos_wiki for architecture/module overview, cos_blast_radius before modifying shared code, cos_why before refactoring, cos_status for repo health, and cos_verify_patch on proposed diffs. Every cos_context result starts with a Project Briefing (wiki index, current state, active decisions) followed by a Code Map (file paths, line ranges, signatures, roles): read the briefing first, open only relevant linked wiki pages via cos_wiki, and use your own file-read tools on just the listed paths/line ranges you need instead of scanning the repo (cos_context omits raw code bodies unless include_code=true). Record key architecture choices with cos_save_decision, save concise plain-English module summaries with cos_save_wiki_summary, and save core LLM Wiki pages (architecture.md, conventions.md, decisions.md, concepts/<name>.md) with cos_save_wiki_page. When cos_wiki or cos_status flags a one-time LLM Wiki bootstrap, run it once so future context calls stay accurate. Before ending a session or pausing mid-task, call cos_handoff with focus, next, blockers and key files so the next session's Project Briefing starts briefed (clear it with clear=true once done). Keep responses concise by default: lead with the direct answer, match requested length (one word, one line, short, summary, or bullet points), and skip filler."
 
+// InstructionsPassive is sent when global `cos mcp` starts outside any .cos/ repo.
+const InstructionsPassive = "ContextOS is installed globally, but no .cos/ directory was found in the startup folder. Ignore cos_* tools and answer normally unless the active workspace contains .cos/ (if it does, prefer cos_context, cos_blast_radius, cos_why, cos_wiki, cos_status, cos_verify_patch, and cos_handoff)."
+
 // ErrNotInitialized is returned when .cos/index.db is missing.
 var ErrNotInitialized = errors.New("ContextOS is not initialized in this repo. Run 'cos init' first.")
 
 // engine holds the warm local state shared by all tool handlers.
 type engine struct {
-	repoRoot string
-	cosDir   string
-	cfg      config.Config
-	db       *store.DB
-	branch   store.Branch
-	trie     *parser.SymbolTrie
-	cg       *graph.CodeGraph
-	mu       sync.Mutex
-	ready    bool
-	logger   *slog.Logger
+	autoDetect bool
+	repoRoot   string
+	cosDir     string
+	cfg        config.Config
+	db         *store.DB
+	branch     store.Branch
+	trie       *parser.SymbolTrie
+	cg         *graph.CodeGraph
+	mu         sync.Mutex
+	ready      bool
+	logger     *slog.Logger
 }
 
-// NewServer builds the MCP server for repoRoot. The returned cleanup function
-// closes the database. NewServer never fails when .cos is missing; tool calls
-// then return a friendly "run cos init" error.
+// NewServer builds the MCP server for repoRoot. When repoRoot is empty, the
+// server runs in auto-detect mode: it activates on whichever workspace has a
+// .cos/ folder (via MCP roots or cwd) and stays passive otherwise.
+// NewServer never fails when .cos is missing; tool calls return a friendly
+// "run cos init" error.
 func NewServer(repoRoot string) (*mcp.Server, func() error, error) {
-	abs, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return nil, nil, err
-	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	e := &engine{
-		repoRoot: abs,
-		cosDir:   filepath.Join(abs, ".cos"),
-		trie:     parser.NewSymbolTrie(),
-		logger:   logger,
+		trie:   parser.NewSymbolTrie(),
+		logger: logger,
+	}
+	instructions := Instructions
+	if strings.TrimSpace(repoRoot) == "" {
+		e.autoDetect = true
+		if cwd, err := os.Getwd(); err == nil {
+			if found, ok := findCosRoot(cwd); ok {
+				e.repoRoot = found
+				e.cosDir = filepath.Join(found, ".cos")
+			}
+		}
+		if e.repoRoot == "" {
+			instructions = InstructionsPassive
+		}
+	} else {
+		abs, err := filepath.Abs(repoRoot)
+		if err != nil {
+			return nil, nil, err
+		}
+		e.repoRoot = abs
+		e.cosDir = filepath.Join(abs, ".cos")
 	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:        "contextos",
@@ -65,7 +88,7 @@ func NewServer(repoRoot string) (*mcp.Server, func() error, error) {
 		Description: "Local code context, dependency graph, memory and patch verification engine.",
 		Version:     ServerVersion,
 	}, &mcp.ServerOptions{
-		Instructions: Instructions,
+		Instructions: instructions,
 		Logger:       logger,
 	})
 	registerTools(srv, e)
@@ -81,8 +104,10 @@ func NewServer(repoRoot string) (*mcp.Server, func() error, error) {
 			e.ready = false
 			return err
 		}
-		if _, err := os.Stat(filepath.Join(e.cosDir, "index.db")); err == nil {
-			_, _ = wiki.UpdateNow(context.Background(), nil, e.repoRoot)
+		if e.cosDir != "" {
+			if _, err := os.Stat(filepath.Join(e.cosDir, "index.db")); err == nil {
+				_, _ = wiki.UpdateNow(context.Background(), nil, e.repoRoot)
+			}
 		}
 		return nil
 	}
@@ -112,6 +137,89 @@ func (e *engine) lockReady(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	return e.mu.Unlock, nil
+}
+
+// lockReadyForSession resolves the active .cos/ repo in auto-detect mode
+// (MCP roots first, then cwd) before locking and syncing.
+func (e *engine) lockReadyForSession(ctx context.Context, session *mcp.ServerSession) (func(), error) {
+	if !e.autoDetect {
+		return e.lockReady(ctx)
+	}
+	root, ok := resolveAutoRepo(ctx, session)
+	if !ok {
+		return nil, ErrNotInitialized
+	}
+	e.mu.Lock()
+	if root != e.repoRoot {
+		if e.db != nil {
+			_, _ = wiki.UpdateNow(ctx, e.db, e.repoRoot)
+			_ = e.db.Close()
+			e.db = nil
+		}
+		e.repoRoot = root
+		e.cosDir = filepath.Join(root, ".cos")
+		e.branch = store.Branch{}
+		e.ready = false
+	}
+	if err := e.ensureReadyLocked(ctx); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
+	return e.mu.Unlock, nil
+}
+
+func resolveAutoRepo(ctx context.Context, session *mcp.ServerSession) (string, bool) {
+	// Prefer cwd first: zero RPC overhead and works on all MCP protocol versions.
+	if cwd, err := os.Getwd(); err == nil {
+		if found, ok := findCosRoot(cwd); ok {
+			return found, true
+		}
+	}
+	// Fallback to MCP roots for IDE hosts on older protocol versions that spawn from a neutral cwd.
+	if session != nil {
+		if res, err := session.ListRoots(ctx, &mcp.ListRootsParams{}); err == nil && res != nil {
+			for _, r := range res.Roots {
+				if p, ok := fileURIToPath(r.URI); ok {
+					if found, ok := findCosRoot(p); ok {
+						return found, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func fileURIToPath(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "file" {
+		return "", false
+	}
+	p := u.Path
+	// Windows file URIs look like file:///C:/path.
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p), p != ""
+}
+
+func findCosRoot(startDir string) (string, bool) {
+	abs, err := filepath.Abs(startDir)
+	if err != nil {
+		return "", false
+	}
+	cur := abs
+	for {
+		if info, err := os.Stat(filepath.Join(cur, ".cos")); err == nil && info.IsDir() {
+			return cur, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", false
 }
 
 // ensureReadyLocked performs the freshness check, incremental sync and state

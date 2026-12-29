@@ -87,6 +87,15 @@ func ServerEntry(repoRoot string) (map[string]any, error) {
 	}, nil
 }
 
+// GlobalServerEntry builds the repo-agnostic mcpServers.cos entry.
+// Without --repo, `cos mcp` auto-detects .cos/ from the active workspace.
+func GlobalServerEntry() map[string]any {
+	return map[string]any{
+		"command": CommandPath(),
+		"args":    []string{"mcp"},
+	}
+}
+
 // ConfigSnippet returns the exact JSON block for one host config.
 func ConfigSnippet(repoRoot string) (string, error) {
 	entry, err := ServerEntry(repoRoot)
@@ -109,9 +118,14 @@ func InstallConfig(target, repoRoot string, global bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	entry, err := ServerEntry(repoRoot)
-	if err != nil {
-		return "", err
+	var entry map[string]any
+	if global {
+		entry = GlobalServerEntry()
+	} else {
+		entry, err = ServerEntry(repoRoot)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	root := map[string]any{}

@@ -145,3 +145,18 @@ func TestInstallUnknownTarget(t *testing.T) {
 		t.Fatal("expected error for unknown target")
 	}
 }
+
+func TestInstallGlobalOmitsRepoFlag(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", os.Getenv("USERPROFILE"))
+	path, err := InstallConfig("claude", t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("InstallConfig global: %v", err)
+	}
+	root := readJSON(t, path)
+	cos := root["mcpServers"].(map[string]any)["cos"].(map[string]any)
+	args, _ := cos["args"].([]any)
+	if len(args) != 1 || args[0] != "mcp" {
+		t.Fatalf("global args = %v, want [mcp]", args)
+	}
+}

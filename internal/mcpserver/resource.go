@@ -22,7 +22,7 @@ func registerResource(srv *mcp.Server, e *engine) {
 		Description: "Repository overview: active branch, HEAD SHA, frameworks, directory file counts, symbols, edges and ADR count.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		unlock, err := e.lockReady(ctx)
+		unlock, err := e.lockReadyForSession(ctx, req.Session)
 		if err != nil {
 			return nil, err
 		}

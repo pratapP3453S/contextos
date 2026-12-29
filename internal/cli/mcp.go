@@ -19,9 +19,14 @@ func newMcpCmd() *cobra.Command {
 		Long:  "Run the ContextOS Model Context Protocol server over stdio. Stdout carries JSON-RPC only; logs go to stderr.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repo, err := resolveRepo()
-			if err != nil {
-				return err
+			// Omit --repo when unset so global MCP configs auto-detect .cos/ per workspace.
+			repo := ""
+			if cmd.Flags().Changed("repo") {
+				var err error
+				repo, err = resolveRepo()
+				if err != nil {
+					return err
+				}
 			}
 			return mcpserver.RunStdio(cmd.Context(), repo)
 		},

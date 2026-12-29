@@ -164,7 +164,7 @@ func registerTools(srv *mcp.Server, e *engine) {
 // ----- cos_handoff -----
 
 func (e *engine) toolHandoff(ctx context.Context, req *mcp.CallToolRequest, in handoffInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -211,7 +211,7 @@ func (e *engine) toolHandoff(ctx context.Context, req *mcp.CallToolRequest, in h
 // ----- cos_context -----
 
 func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in contextInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -264,7 +264,7 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 // ----- cos_blast_radius -----
 
 func (e *engine) toolBlastRadius(ctx context.Context, req *mcp.CallToolRequest, in blastInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -409,7 +409,7 @@ func resolveTargetFile(cg *graph.CodeGraph, target string) (int64, string) {
 // ----- cos_why -----
 
 func (e *engine) toolWhy(ctx context.Context, req *mcp.CallToolRequest, in whyInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -494,7 +494,7 @@ func (e *engine) toolWhy(ctx context.Context, req *mcp.CallToolRequest, in whyIn
 // ----- cos_search -----
 
 func (e *engine) toolSearch(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -597,7 +597,7 @@ func (e *engine) toolSearch(ctx context.Context, req *mcp.CallToolRequest, in se
 // ----- cos_verify_patch -----
 
 func (e *engine) toolVerifyPatch(ctx context.Context, req *mcp.CallToolRequest, in verifyPatchInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -670,7 +670,7 @@ func SlugifyDecisionTitle(title string) (string, error) {
 }
 
 func (e *engine) toolSaveDecision(ctx context.Context, req *mcp.CallToolRequest, in saveDecisionInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -730,7 +730,7 @@ func (e *engine) toolSaveDecision(ctx context.Context, req *mcp.CallToolRequest,
 // ----- cos_status -----
 
 func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in statusInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -756,7 +756,7 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 // ----- cos_wiki -----
 
 func (e *engine) toolWiki(ctx context.Context, req *mcp.CallToolRequest, in wikiInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -803,7 +803,7 @@ func (e *engine) toolWiki(ctx context.Context, req *mcp.CallToolRequest, in wiki
 // ----- cos_save_wiki_summary -----
 
 func (e *engine) toolSaveWikiSummary(ctx context.Context, req *mcp.CallToolRequest, in saveWikiSummaryInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -826,7 +826,7 @@ func (e *engine) toolSaveWikiSummary(ctx context.Context, req *mcp.CallToolReque
 // ----- cos_save_wiki_page -----
 
 func (e *engine) toolSaveWikiPage(ctx context.Context, req *mcp.CallToolRequest, in saveWikiPageInput) (*mcp.CallToolResult, any, error) {
-	unlock, err := e.lockReady(ctx)
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
