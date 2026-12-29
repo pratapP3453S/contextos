@@ -870,6 +870,13 @@ func runCompactContextPreview(ctx context.Context, repo, query string, budget in
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "**Context preview for `%s`**\n\n", query)
+	if len(fullFiles) == 0 && len(sigFiles) == 0 {
+		if len(res.GrepHits) > 0 {
+			fmt.Fprintf(&sb, "**Text matches only (%d):**\n_No indexed code symbols matched; only grep hits and briefing/notes are included._\n", len(res.GrepHits))
+		} else {
+			sb.WriteString("_No indexed code files matched — only briefing/notes are included (no unrelated files added). Try a symbol or file name._\n")
+		}
+	}
 	if len(fullFiles) > 0 {
 		fmt.Fprintf(&sb, "**Full code (%d):**\n", len(fullFiles))
 		for _, f := range limitStrings(fullFiles, 5) {
@@ -922,6 +929,8 @@ func runLocalBrief(ctx context.Context, repo, query string, budget int) (string,
 	}
 	if len(res.Anchors) > 0 {
 		sb.WriteString("\nKey symbols: " + strings.Join(res.Anchors, ", ") + "\n")
+	} else if len(res.GrepHits) == 0 && len(res.Packed) > 0 {
+		sb.WriteString("\nNo direct symbol or file matched (briefing/notes only — no unrelated files added).\n")
 	}
 	memCount := 0
 	for _, p := range res.Packed {

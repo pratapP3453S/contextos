@@ -82,7 +82,12 @@ func doctorRepo(ctx context.Context, repo string, out io.Writer) error {
 				line("FAIL", "FTS5 not working: "+err.Error())
 				failed = true
 			} else {
-				line("OK", ".cos/index.db opens and FTS5 responds")
+				_ = db.Compact(ctx)
+				if info, statErr := os.Stat(dbPath); statErr == nil {
+					line("OK", fmt.Sprintf(".cos/index.db opens, FTS5 responds (%.1f KB)", float64(info.Size())/1024.0))
+				} else {
+					line("OK", ".cos/index.db opens and FTS5 responds")
+				}
 			}
 		}
 	} else {

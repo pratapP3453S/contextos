@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/pratapP3453S/contextos/internal/parser"
@@ -99,9 +100,9 @@ func CheckPatch(ctx context.Context, repoRoot string, patches []FilePatch, files
 		}
 		sort.Strings(langs)
 		for _, lang := range langs {
-			issues := runTypecheck(ctx, repoRoot, opts.TypeChecker[lang], files, lang)
-			for _, msg := range issues {
-				add("typecheck", byLang[lang][0], 0, msg)
+			issues := runTypecheck(ctx, repoRoot, opts.TypeChecker[lang], files, lang, byLang[lang][0])
+			for _, iss := range issues {
+				add(iss.Gate, iss.File, iss.Line, iss.Message)
 			}
 		}
 	}
@@ -283,17 +284,95 @@ func localTargetExists(repoRoot, fromFile, spec string, files map[string][]byte)
 	return false
 }
 
-func runTypecheck(ctx context.Context, repoRoot, command string, files map[string][]byte, lang string) []string {
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
+const maxTypecheckIssues = 20
+
+var (
+	typecheckColonRe = regexp.MustCompile(`^((?:[A-Za-z]:)?[^:\r\n]+):(\d+)(?::\d+)?:\s*(.+)$`)
+	typecheckParenRe = regexp.MustCompile(`^((?:[A-Za-z]:)?[^(\r\n]+)\((\d+)(?:,\d+)?\):\s*(.+)$`)
+)
+
+func normalizeTypecheckPath(rawPath, overlay string) string {
+	p := path.Clean(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
+	if overlay != "" {
+		ov := strings.TrimSuffix(path.Clean(strings.ReplaceAll(overlay, "\\", "/")), "/") + "/"
+		if len(p) > len(ov) {
+			if strings.HasPrefix(p, ov) || (len(p) >= 2 && p[1] == ':' && strings.EqualFold(p[:len(ov)], ov)) {
+				p = p[len(ov):]
+			}
+		}
+	}
+	return strings.TrimPrefix(p, "./")
+}
+
+// parseTypecheckOutput extracts per-file/line diagnostics from common compiler
+// outputs (go vet/build, tsc, dotnet, rustc, gcc/clang, mypy/pyright) and
+// falls back to fallbackFile:0 only when no diagnostic line matches.
+func parseTypecheckOutput(raw, overlay, fallbackFile string) []CheckIssue {
+	var issues []CheckIssue
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		var m []string
+		if m = typecheckColonRe.FindStringSubmatch(t); m == nil {
+			m = typecheckParenRe.FindStringSubmatch(t)
+		}
+		if m == nil {
+			continue
+		}
+		ln, err := strconv.Atoi(m[2])
+		if err != nil || ln <= 0 {
+			continue
+		}
+		issues = append(issues, CheckIssue{
+			Gate:    "typecheck",
+			File:    normalizeTypecheckPath(m[1], overlay),
+			Line:    ln,
+			Message: strings.TrimSpace(m[3]),
+		})
+		if len(issues) >= maxTypecheckIssues {
+			break
+		}
+	}
+	if len(issues) > 0 {
+		return issues
+	}
+	msg := strings.TrimSpace(raw)
+	if len(msg) > 1500 {
+		msg = msg[:1500]
+	}
+	return []CheckIssue{{Gate: "typecheck", File: fallbackFile, Line: 0, Message: msg}}
+}
+
+var typecheckSkipDirs = map[string]bool{
+	".git": true, ".cos": true, "node_modules": true, "vendor": true,
+	"dist": true, "build": true, "target": true, ".next": true,
+	".venv": true, "venv": true, "__pycache__": true, ".cache": true,
+	"bin": true, "obj": true, ".idea": true, ".vscode": true,
+}
+
+func copyOrLinkFile(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
 		return nil
 	}
-	overlay, err := os.MkdirTemp("", "cos-typecheck-*")
+	in, err := os.Open(src)
 	if err != nil {
-		return []string{"could not create overlay: " + err.Error()}
+		return err
 	}
-	defer os.RemoveAll(overlay)
-	// Copy repo into overlay, skipping .git and .cos.
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func buildTypecheckOverlay(repoRoot, overlay, lang string, files map[string][]byte) error {
 	_ = filepath.WalkDir(repoRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -304,46 +383,58 @@ func runTypecheck(ctx context.Context, repoRoot, command string, files map[strin
 		}
 		base := d.Name()
 		if d.IsDir() {
-			if base == ".git" || base == ".cos" || base == "node_modules" || base == "vendor" {
+			if rel != "." && typecheckSkipDirs[strings.ToLower(base)] {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if rel == "." {
+		if rel == "." || !d.Type().IsRegular() {
 			return nil
 		}
 		dst := filepath.Join(overlay, rel)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil
 		}
-		data, rerr := os.ReadFile(p)
-		if rerr == nil {
-			_ = os.WriteFile(dst, data, 0o644)
-		}
+		_ = copyOrLinkFile(p, dst)
 		return nil
 	})
-	// Overlay patched files.
+	// Overlay patched files after breaking any hardlink so repo files are never mutated.
 	for rel, content := range files {
 		if parser.DetectLanguage(rel) != lang {
 			continue
 		}
 		dst := filepath.Join(overlay, filepath.FromSlash(rel))
 		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-		_ = os.WriteFile(dst, content, 0o644)
+		_ = os.Remove(dst)
+		if err := os.WriteFile(dst, content, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runTypecheck(ctx context.Context, repoRoot, command string, files map[string][]byte, lang, fallbackFile string) []CheckIssue {
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return nil
+	}
+	overlay, err := os.MkdirTemp("", "cos-typecheck-*")
+	if err != nil {
+		return []CheckIssue{{Gate: "typecheck", File: fallbackFile, Line: 0, Message: "could not create overlay: " + err.Error()}}
+	}
+	defer os.RemoveAll(overlay)
+	if err := buildTypecheckOverlay(repoRoot, overlay, lang, files); err != nil {
+		return []CheckIssue{{Gate: "typecheck", File: fallbackFile, Line: 0, Message: "could not populate overlay: " + err.Error()}}
 	}
 	cmd := exec.CommandContext(ctx, fields[0], fields[1:]...)
 	cmd.Dir = overlay
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = err.Error()
+		raw := strings.TrimSpace(string(out))
+		if raw == "" {
+			raw = err.Error()
 		}
-		if len(msg) > 1500 {
-			msg = msg[:1500]
-		}
-		return []string{msg}
+		return parseTypecheckOutput(raw, overlay, fallbackFile)
 	}
-	_ = io.Discard
 	return nil
 }

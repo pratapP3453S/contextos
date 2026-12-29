@@ -248,8 +248,35 @@ func TestRunOrchestratedMessageShapeAndAttachments(t *testing.T) {
 	if len(implAtts) != 1 || implAtts[0].MIMEType != "image/png" {
 		t.Fatalf("anthropic implement step should keep only image attachment, got %+v", implAtts)
 	}
+	if len(res.Warnings) != 1 ||
+		!strings.Contains(res.Warnings[0], "doc.pdf") ||
+		!strings.Contains(res.Warnings[0], "implement") ||
+		!strings.Contains(res.Warnings[0], "anthropic") ||
+		strings.Contains(res.Warnings[0], "gemini") {
+		t.Fatalf("expected single PDF skip warning for anthropic implement step, got %+v", res.Warnings)
+	}
 	if res.Model != "anthropic" {
 		t.Fatalf("expected res.Model from implement response, got %q", res.Model)
+	}
+
+	// Parallel lanes must also warn when a non-Gemini lane drops a PDF (and stay silent for Gemini).
+	lr, err := RunParallelLanes(context.Background(), profiles[0], profiles[1], config.ProviderProfile{}, Request{
+		Query:       "compare",
+		Messages:    []llm.ChatMessage{{Role: "user", Content: "compare"}},
+		Attachments: atts,
+		Secrets:     ks,
+		Factory: func(p config.ProviderProfile, secret string) (llm.Provider, error) {
+			if p.ID == "p1" {
+				return &recordingProvider{name: "gemini", reply: "left"}, nil
+			}
+			return &recordingProvider{name: "anthropic", reply: "right"}, nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunParallelLanes: %v", err)
+	}
+	if len(lr.Warnings) != 1 || !strings.Contains(lr.Warnings[0], "doc.pdf") || !strings.Contains(lr.Warnings[0], "right") || !strings.Contains(lr.Warnings[0], "anthropic") {
+		t.Fatalf("expected single PDF skip warning for right anthropic lane, got %+v", lr.Warnings)
 	}
 }
 

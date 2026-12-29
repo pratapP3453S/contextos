@@ -97,6 +97,83 @@ func TestSharedSummaryCacheAndDeltaEnrich(t *testing.T) {
 	}
 }
 
+func TestContentAddressedShardsParallelDevsAndLegacyFallback(t *testing.T) {
+	repo := t.TempDir()
+	pk := ProjectKnowledge{
+		Name: "demo",
+		Modules: []ModuleKnowledge{{
+			Name: "billing", Slug: "billing", FileCount: 2, TopSymbols: []string{"Charge"},
+		}},
+	}
+	writeTestKnowledge(t, repo, pk)
+	hashA := "aaaa111122223333"
+	hashB := "bbbb444455556666"
+
+	// Two parallel devs modify the same module differently -> distinct shards, zero conflict.
+	if err := SaveSharedSummaryEntry(repo, SharedSummaryEntry{
+		Module: "billing", Slug: "billing", ContentHash: hashA,
+		Summary: "- Dev A billing.", Provider: "mock", UpdatedAt: "2026-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveSharedSummaryEntry(repo, SharedSummaryEntry{
+		Module: "billing", Slug: "billing", ContentHash: hashB,
+		Summary: "- Dev B billing.", Provider: "mock", UpdatedAt: "2026-01-02T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both exact hashes resolve cleanly with zero cross-overwrite!
+	if a, ok := LookupSharedSummary(repo, "billing", hashA); !ok || a.Summary != "- Dev A billing." {
+		t.Fatalf("hashA lookup failed: %+v ok=%v", a, ok)
+	}
+	if b, ok := LookupSharedSummary(repo, "billing", hashB); !ok || b.Summary != "- Dev B billing." {
+		t.Fatalf("hashB lookup failed: %+v ok=%v", b, ok)
+	}
+
+	// Identical (hash, summary) skips rewrite so UpdatedAt does not churn Git diffs.
+	if err := SaveSharedSummaryEntry(repo, SharedSummaryEntry{
+		Module: "billing", Slug: "billing", ContentHash: hashA,
+		Summary: "- Dev A billing.", Provider: "mock", UpdatedAt: "2099-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := LookupSharedSummary(repo, "billing", hashA); !ok || a.UpdatedAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("expected unchanged shard to skip timestamp churn, got %+v", a)
+	}
+
+	// Conflicted/corrupted shard does not crash lookup or load; PruneWiki cleans stale + bad shards.
+	badShard := filepath.Join(summariesDir(repo), "billing-deadbeef0000.json")
+	if err := os.WriteFile(badShard, []byte("<<<<<<< HEAD\n{bad json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LookupSharedSummary(repo, "billing", "deadbeef0000"); ok {
+		t.Fatal("expected conflicted shard to be ignored safely")
+	}
+	removed, err := PruneWiki(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 3 {
+		t.Fatalf("expected 3 stale/conflicted shards pruned, got %v", removed)
+	}
+
+	// Legacy summaries.json fallback still works.
+	legacy := SharedSummaryCache{
+		Version: 1,
+		Entries: map[string]SharedSummaryEntry{
+			"legacy": {Module: "legacy", Slug: "legacy", ContentHash: "cccc999900001111", Summary: "- Legacy summary.", Provider: "mock"},
+		},
+	}
+	b, _ := json.Marshal(legacy)
+	if err := os.WriteFile(sharedCachePath(repo), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := LookupSharedSummary(repo, "legacy", "cccc999900001111"); !ok || got.Summary != "- Legacy summary." {
+		t.Fatalf("legacy fallback failed: %+v ok=%v", got, ok)
+	}
+}
+
 func TestAutoBudgetAndQueueCoalesce(t *testing.T) {
 	repo := t.TempDir()
 	if !CanSpendAutoTokens(repo, 100) {

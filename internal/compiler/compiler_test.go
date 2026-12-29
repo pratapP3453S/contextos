@@ -131,3 +131,60 @@ func TestBuildContextIntegration(t *testing.T) {
 		t.Fatalf("expected no fake savings when used >= baseline: %q", got)
 	}
 }
+
+func TestBuildContextNoMatchDoesNotAddRandomFiles(t *testing.T) {
+	repo := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("alpha.go", "package main\nfunc AlphaFunc() string { return \"alpha\" }\n")
+	write("beta.go", "package main\nfunc BetaFunc() string { return \"beta\" }\n")
+	write(".cos/wiki/NOW.md", "# Now\n- Focus: NOMATCH_BRIEFING_SENTINEL\n")
+
+	db, err := store.Open(filepath.Join(repo, ".cos", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	branchID, _ := db.UpsertBranch(ctx, "main", "UNBORN", true)
+	if _, err := parser.SyncRepo(ctx, db, repo, branchID, config.Default()); err != nil {
+		t.Fatal(err)
+	}
+
+	const missQuery = "zzzNoSuchSymbolOrTerm98765"
+	for _, tc := range []struct {
+		name string
+		run  func() (BuildResult, error)
+		want string
+	}{
+		{"full", func() (BuildResult, error) { return BuildContext(ctx, db, repo, branchID, missQuery, 8000) }, "no matching indexed code context"},
+		{"map", func() (BuildResult, error) { return BuildContextMap(ctx, db, repo, branchID, missQuery, 8000) }, "no matching indexed code map entries"},
+	} {
+		res, err := tc.run()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(res.Anchors) != 0 || len(res.GrepHits) != 0 || res.TouchedFiles != 0 || res.SavedPercent != 0 {
+			t.Fatalf("%s: expected clean zero-match result, got anchors=%v grep=%v touched=%d saved=%.1f",
+				tc.name, res.Anchors, res.GrepHits, res.TouchedFiles, res.SavedPercent)
+		}
+		for _, p := range res.Packed {
+			if p.Candidate.ItemKind != "briefing" {
+				t.Fatalf("%s: unexpected non-briefing item packed on miss: %+v", tc.name, p.Candidate)
+			}
+		}
+		if !strings.Contains(res.Prompt, tc.want) || !strings.Contains(res.Prompt, "NOMATCH_BRIEFING_SENTINEL") {
+			t.Fatalf("%s: prompt missing zero-match explanation or briefing:\n%s", tc.name, res.Prompt)
+		}
+		if strings.Contains(res.Prompt, "AlphaFunc") || strings.Contains(res.Prompt, "BetaFunc") {
+			t.Fatalf("%s: leaked unrelated files on zero match:\n%s", tc.name, res.Prompt)
+		}
+	}
+}

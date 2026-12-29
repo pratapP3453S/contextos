@@ -42,6 +42,7 @@ type Result struct {
 	Model            string      `json:"model,omitempty"`
 	Steps            []StepTrace `json:"steps"`
 	ReasoningSummary string      `json:"reasoning_summary,omitempty"`
+	Warnings         []string    `json:"warnings,omitempty"`
 }
 
 // LaneResult is the output of a parallel lane run.
@@ -51,6 +52,7 @@ type LaneResult struct {
 	Center    string      `json:"center"`
 	Conflicts int         `json:"conflicts"`
 	Steps     []StepTrace `json:"steps"`
+	Warnings  []string    `json:"warnings,omitempty"`
 }
 
 // ProviderFactory builds an llm.Provider from a profile + secret.
@@ -83,21 +85,52 @@ func baseMessages(req Request) []llm.ChatMessage {
 }
 
 // attachmentsFor keeps PDF inline data only for Gemini; image parts are supported everywhere.
-func attachmentsFor(providerName string, atts []llm.Attachment) []llm.Attachment {
-	if len(atts) == 0 {
-		return nil
+// Returns the original slice without copying when nothing is dropped.
+func attachmentsFor(stepLabel, providerName string, atts []llm.Attachment) ([]llm.Attachment, []string) {
+	if len(atts) == 0 || strings.EqualFold(providerName, "gemini") {
+		return atts, nil
 	}
-	out := make([]llm.Attachment, 0, len(atts))
-	for _, a := range atts {
-		if a.MIMEType == "application/pdf" && !strings.EqualFold(providerName, "gemini") {
+	var (
+		out      []llm.Attachment
+		warnings []string
+		dropped  bool
+	)
+	for i, a := range atts {
+		if a.MIMEType == "application/pdf" {
+			if !dropped {
+				dropped = true
+				out = make([]llm.Attachment, i, len(atts)-1)
+				copy(out, atts[:i])
+			}
+			warnings = append(warnings, fmt.Sprintf("skipped PDF %s for %s (%s): inline PDF requires Gemini", a.Name, stepLabel, providerName))
 			continue
 		}
-		out = append(out, a)
+		if dropped {
+			out = append(out, a)
+		}
+	}
+	if !dropped {
+		return atts, nil
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, warnings
 	}
-	return out
+	return out, warnings
+}
+
+func appendUniqueWarnings(dst *[]string, items []string) {
+	for _, w := range items {
+		exists := false
+		for _, cur := range *dst {
+			if cur == w {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			*dst = append(*dst, w)
+		}
+	}
 }
 
 func appendInstruction(system, extra string) string {
@@ -224,18 +257,20 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return res, err
 		}
+		keptAtts, attWarnings := attachmentsFor(role, prov.Name(), req.Attachments)
 		start := time.Now()
 		resp, err := prov.Generate(ctx, llm.Request{
 			Model:       prof.Model,
 			System:      req.System,
 			Messages:    msgs,
-			Attachments: attachmentsFor(prov.Name(), req.Attachments),
+			Attachments: keptAtts,
 			MaxTokens:   maxTokens,
 			Temperature: 0.2,
 		})
 		if err != nil {
 			return res, err
 		}
+		appendUniqueWarnings(&res.Warnings, attWarnings)
 		model := resp.Model
 		if model == "" {
 			model = prof.Model
@@ -280,12 +315,13 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		}
 		return fallbackSingle()
 	}
+	planAtts, planWarnings := attachmentsFor(RolePlan, planProv.Name(), req.Attachments)
 	start := time.Now()
 	planResp, err := planProv.Generate(ctx, llm.Request{
 		Model:       planProf.Model,
 		System:      appendInstruction(req.System, "Planning step: produce a crisp 3-6 bullet plan for the user's task. Do not write code or diffs yet."),
 		Messages:    msgs,
-		Attachments: attachmentsFor(planProv.Name(), req.Attachments),
+		Attachments: planAtts,
 		MaxTokens:   500,
 		Temperature: 0.2,
 	})
@@ -295,6 +331,7 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 		}
 		return fallbackSingle()
 	}
+	appendUniqueWarnings(&res.Warnings, planWarnings)
 	res.Plan = planResp.Content
 	res.Steps = append(res.Steps, StepTrace{
 		Role:      RolePlan,
@@ -319,18 +356,20 @@ func RunOrchestrated(ctx context.Context, req Request) (Result, error) {
 	} else {
 		implMsgs = append(implMsgs, llm.ChatMessage{Role: "user", Content: "Task: " + req.Query + planBlock})
 	}
+	implAtts, implWarnings := attachmentsFor(RoleImplement, implProv.Name(), req.Attachments)
 	start = time.Now()
 	implResp, err := implProv.Generate(ctx, llm.Request{
 		Model:       implProf.Model,
 		System:      req.System,
 		Messages:    implMsgs,
-		Attachments: attachmentsFor(implProv.Name(), req.Attachments),
+		Attachments: implAtts,
 		MaxTokens:   maxTokens,
 		Temperature: 0.2,
 	})
 	if err != nil {
 		return res, err
 	}
+	appendUniqueWarnings(&res.Warnings, implWarnings)
 	res.Answer = implResp.Content
 	res.Model = implResp.Model
 	if res.Model == "" {
@@ -437,13 +476,14 @@ func RunParallelLanes(ctx context.Context, leftProf, rightProf, mergeProfile con
 		safeEvent(label, "running")
 		prov, err := factory(prof, resolveSecret(prof, req.Secrets))
 		if err == nil {
+			laneAtts, laneWarnings := attachmentsFor(label, prov.Name(), req.Attachments)
 			var resp llm.Response
 			start := time.Now()
 			resp, err = prov.Generate(ctx, llm.Request{
 				Model:       prof.Model,
 				System:      req.System,
 				Messages:    msgs,
-				Attachments: attachmentsFor(prov.Name(), req.Attachments),
+				Attachments: laneAtts,
 				MaxTokens:   maxTokens,
 				Temperature: 0.2,
 			})
@@ -462,6 +502,7 @@ func RunParallelLanes(ctx context.Context, leftProf, rightProf, mergeProfile con
 					Tokens:    resp.OutTokens,
 					InTokens:  resp.InTokens,
 				})
+				appendUniqueWarnings(&lr.Warnings, laneWarnings)
 				mu.Unlock()
 				safeEvent(label, "done")
 				return

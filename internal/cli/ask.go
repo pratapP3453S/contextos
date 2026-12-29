@@ -74,6 +74,7 @@ type AskResult struct {
 	ContextPill      string                   `json:"-"`
 	Steps            []orchestrator.StepTrace `json:"steps,omitempty"`
 	ReasoningSummary string                   `json:"reasoning_summary,omitempty"`
+	Warnings         []string                 `json:"warnings,omitempty"`
 }
 
 func newAskCmd() *cobra.Command {
@@ -199,11 +200,18 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 			return result, err
 		}
 		packMs := time.Since(packStart).Milliseconds()
-		anchorSummary := strings.Join(compiled.Anchors, ", ")
-		if len(anchorSummary) > 120 {
-			anchorSummary = anchorSummary[:117] + "…"
+		switch {
+		case len(compiled.Anchors) > 0:
+			anchorSummary := strings.Join(compiled.Anchors, ", ")
+			if len(anchorSummary) > 120 {
+				anchorSummary = anchorSummary[:117] + "…"
+			}
+			emit("search", "done", "Mapped symbols", anchorSummary, 0, packMs)
+		case len(compiled.GrepHits) > 0:
+			emit("search", "done", "Text matches only", fmt.Sprintf("%d grep hit(s) outside indexed symbols — no unrelated files added", len(compiled.GrepHits)), 0, packMs)
+		default:
+			emit("search", "done", "No direct code match", "briefing/notes only — no unrelated files added", 0, packMs)
 		}
-		emit("search", "done", "Mapped symbols", anchorSummary, 0, packMs)
 		packDetail := compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent)
 		emit("pack", "done", "Packing context", packDetail, compiled.UsedTokens, packMs)
 		if len(compiled.Packed) > 0 {
@@ -252,6 +260,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	if !opts.JSON {
 		fmt.Fprintf(out, "Context: %d items | %s (budget %d)\n",
 			len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent), compiled.Budget)
+		if opts.AmendDraft == "" && opts.ReuseCompiled == nil && len(compiled.Anchors) == 0 && len(compiled.GrepHits) == 0 {
+			fmt.Fprintln(out, "Note: no direct symbol or file matched — using briefing/notes only (no unrelated files added).")
+		}
 	}
 	if opts.DryRun {
 		fmt.Fprintln(out, compiled.Prompt)
@@ -427,8 +438,14 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		}
 		llmAttachments = append(llmAttachments, la)
 	}
-	if len(skippedNotes) > 0 && !opts.JSON && !useOrch {
-		fmt.Fprintln(out, strings.Join(skippedNotes, "\n"))
+	if len(skippedNotes) > 0 && !useOrch {
+		result.Warnings = append(result.Warnings, skippedNotes...)
+		for _, w := range skippedNotes {
+			emit("attach", "done", "PDF skipped", w, 0, 0)
+		}
+		if !opts.JSON {
+			fmt.Fprintln(out, strings.Join(skippedNotes, "\n"))
+		}
 	}
 
 	var resp llm.Response
@@ -472,6 +489,17 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 				recordStage(st.Role, "ok", st.Profile+" ("+st.Model+")", st.LatencyMs)
 			}
 			result.Steps = oRes.Steps
+			if len(oRes.Warnings) > 0 {
+				result.Warnings = append(result.Warnings, oRes.Warnings...)
+				for _, w := range oRes.Warnings {
+					emit("attach", "done", "PDF skipped", w, 0, 0)
+				}
+				if !opts.JSON {
+					for _, w := range oRes.Warnings {
+						fmt.Fprintf(out, "(note: %s)\n", w)
+					}
+				}
+			}
 			if oRes.Plan != "" {
 				reasoningSummary = oRes.Plan
 			} else {

@@ -1,0 +1,107 @@
+body {
+  width: 300px;
+  margin: 0;
+  padding: 14px;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: #0b1220;
+  color: #e2e8f0;
+  font-size: 12px;
+}
+
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.pill {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  font-weight: 700;
+}
+
+.pill.ok {
+  background: #14532d;
+  color: #bbf7d0;
+}
+
+.pill.off {
+  background: #450a0a;
+  color: #fecaca;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+label span {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+input, select {
+  background: #111c33;
+  color: #f8fafc;
+  border: 1px solid #263450;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+button {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #f8fafc;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.primary {
+  background: #16a34a;
+  border-color: #22c55e;
+  color: #052e16;
+}
+
+.msg {
+  min-height: 16px;
+  margin: 10px 0 6px;
+  color: #cbd5e1;
+  line-height: 1.4;
+}
+
+.msg.err {
+  color: #fca5a5;
+}
+
+.hint {
+  margin: 0;
+  color: #64748b;
+  font-size: 11px;
+}

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ContextOS Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <h1>ContextOS Bridge</h1>
+    <span id="status-pill" class="pill off">offline</span>
+  </header>
+
+  <label>
+    <span>Local Gateway URL</span>
+    <input id="gateway-url" type="url" placeholder="http://127.0.0.1:4817" />
+  </label>
+
+  <label>
+    <span>Bearer Token</span>
+    <input id="token" type="password" placeholder="Paste token from 'cos bridge'" />
+  </label>
+
+  <div class="row">
+    <label>
+      <span>Token Budget</span>
+      <input id="budget" type="number" min="500" max="32000" step="500" />
+    </label>
+    <label>
+      <span>Mode</span>
+      <select id="mode">
+        <option value="map">Map (saves tokens)</option>
+        <option value="code">Code (includes snippets)</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="actions">
+    <button id="save-btn" class="primary">Save &amp; Test</button>
+    <button id="test-btn">Check Status</button>
+  </div>
+
+  <p id="message" class="msg"></p>
+  <p class="hint">Shortcut on ChatGPT / Gemini / Claude: <strong>Alt+Shift+C</strong> or click <strong>.cos</strong>.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

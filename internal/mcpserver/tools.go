@@ -52,8 +52,9 @@ type verifyPatchInput struct {
 
 type saveDecisionInput struct {
 	Title      string `json:"title" jsonschema:"short decision title"`
-	Body       string `json:"body" jsonschema:"decision text: context, choice and consequence"`
+	Body       string `json:"body" jsonschema:"decision text: context, choice and consequence (or why a rejected approach failed)"`
 	TargetPath string `json:"target_path,omitempty" jsonschema:"optional related repository file path"`
+	Kind       string `json:"kind,omitempty" jsonschema:"note kind: adr (default) or rejected (for dead ends and approaches to avoid)"`
 }
 
 type statusInput struct{}
@@ -121,7 +122,7 @@ func registerTools(srv *mcp.Server, e *engine) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "cos_save_decision",
 		Title:       "ContextOS save decision",
-		Description: "Save a short architecture decision record to .cos/memory/decisions and update memory search. Non-destructive and idempotent.",
+		Description: "Save a durable architecture decision (kind='adr', default) or a rejected approach / dead-end lesson (kind='rejected') to .cos/memory/decisions and update memory search. Non-destructive and idempotent.",
 		Annotations: writeAnnotations("ContextOS save decision"),
 	}, e.toolSaveDecision)
 
@@ -256,6 +257,15 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	fmt.Fprintf(&sb, "saved_pct: %.1f\n", built.SavedPercent)
 	fmt.Fprintf(&sb, "skipped_count: %d\n", skipped)
 	fmt.Fprintf(&sb, "context_items: %d\n", len(built.Packed))
+	fmt.Fprintf(&sb, "matched_anchors: %d\n", len(built.Anchors))
+	switch {
+	case len(built.Anchors) > 0:
+		sb.WriteString("match_status: matched\n")
+	case len(built.GrepHits) > 0:
+		fmt.Fprintf(&sb, "match_status: grep_only (%d text hit(s))\n", len(built.GrepHits))
+	default:
+		sb.WriteString("match_status: no_code_match (briefing/notes only; no unrelated files added)\n")
+	}
 	fmt.Fprintf(&sb, "response_style: %s\n", compiler.ResponseStyleHint(query))
 	if hint := e.wikiMaintenanceHintLocked(); hint != "" {
 		sb.WriteString(hint + "\n")
@@ -694,41 +704,27 @@ func (e *engine) toolSaveDecision(ctx context.Context, req *mcp.CallToolRequest,
 			return errorResult(err.Error()), nil, nil
 		}
 	}
-	dir := filepath.Join(e.cosDir, "memory", "decisions")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	kind, err := memory.NormalizeDecisionKind(in.Kind)
+	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
-	relPath := ".cos/memory/decisions/" + slug + ".md"
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	sb.WriteString("kind: adr\n")
-	sb.WriteString("title: " + oneLineText(title) + "\n")
-	if targetPath != "" {
-		sb.WriteString("target_path: " + targetPath + "\n")
-	}
-	sb.WriteString("source: ai\n")
-	sb.WriteString("status: active\n")
-	sb.WriteString("---\n\n")
-	sb.WriteString(body)
-	sb.WriteString("\n")
-	if err := writeFileAtomic(filepath.Join(dir, slug+".md"), []byte(sb.String())); err != nil {
-		return errorResult(err.Error()), nil, nil
-	}
-	now := time.Now().UnixMilli()
-	if _, err := e.db.UpsertMemoryNote(ctx, store.MemoryNote{
-		NoteKind:   "adr",
+	if _, err := memory.WriteDecision(ctx, e.db, e.cosDir, memory.DecisionInput{
+		Slug:       slug,
+		Kind:       kind,
 		Title:      title,
 		Body:       body,
-		FilePath:   relPath,
 		TargetPath: targetPath,
 		Source:     "ai",
 		Status:     "active",
-		CreatedAt:  now,
-		UpdatedAt:  now,
 	}); err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
-	return textResult("Saved decision: " + relPath + "\nTitle: " + title), nil, nil
+	relPath := ".cos/memory/decisions/" + slug + ".md"
+	label := "Saved decision: "
+	if kind == "rejected" {
+		label = "Saved rejected approach: "
+	}
+	return textResult(label + relPath + "\nTitle: " + title), nil, nil
 }
 
 // ----- cos_status -----

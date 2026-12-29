@@ -7,11 +7,88 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pratapP3453S/contextos/internal/graph"
-	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/store"
 )
+
+const maxCachedBranches = 4
+
+type cachedBranchSnapshot struct {
+	stamp    store.BranchGraphStamp
+	fileRows map[string]store.FileHashRow
+	cg       *graph.CodeGraph
+	lastUsed int64
+}
+
+var (
+	branchCacheMu   sync.RWMutex
+	branchCache     = map[string]*cachedBranchSnapshot{}
+	branchCacheTick int64
+)
+
+func loadBranchSnapshot(ctx context.Context, db *store.DB, branchID string) (map[string]store.FileHashRow, *graph.CodeGraph, error) {
+	if db.Path == "" {
+		fileRows, err := db.ListFileHashes(ctx, branchID)
+		if err != nil {
+			return nil, nil, err
+		}
+		gd, err := db.LoadBranchGraph(ctx, branchID)
+		if err != nil {
+			return nil, nil, err
+		}
+		return fileRows, graph.Build(gd), nil
+	}
+	absPath, err := filepath.Abs(db.Path)
+	if err != nil {
+		absPath = db.Path
+	}
+	key := absPath + "\x00" + branchID
+	stamp, stampErr := db.BranchGraphStamp(ctx, branchID)
+	if stampErr == nil {
+		branchCacheMu.RLock()
+		if entry, ok := branchCache[key]; ok && entry.stamp == stamp {
+			fr, cg := entry.fileRows, entry.cg
+			branchCacheMu.RUnlock()
+			return fr, cg, nil
+		}
+		branchCacheMu.RUnlock()
+	}
+
+	fileRows, err := db.ListFileHashes(ctx, branchID)
+	if err != nil {
+		return nil, nil, err
+	}
+	gd, err := db.LoadBranchGraph(ctx, branchID)
+	if err != nil {
+		return nil, nil, err
+	}
+	cg := graph.Build(gd)
+	if stampErr == nil {
+		branchCacheMu.Lock()
+		branchCacheTick++
+		if _, exists := branchCache[key]; !exists && len(branchCache) >= maxCachedBranches {
+			var oldestKey string
+			var oldestTick int64
+			for k, v := range branchCache {
+				if oldestKey == "" || v.lastUsed < oldestTick {
+					oldestKey = k
+					oldestTick = v.lastUsed
+				}
+			}
+			delete(branchCache, oldestKey)
+		}
+		branchCache[key] = &cachedBranchSnapshot{
+			stamp:    stamp,
+			fileRows: fileRows,
+			cg:       cg,
+			lastUsed: branchCacheTick,
+		}
+		branchCacheMu.Unlock()
+	}
+	return fileRows, cg, nil
+}
 
 // BuildResult is the output of context compilation.
 type BuildResult struct {
@@ -94,23 +171,16 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	keywords := ExtractKeywords(query)
 	qLower := strings.ToLower(query)
 
-	// Load files and symbols.
-	fileRows, err := db.ListFileHashes(ctx, branchID)
+	// Load (or reuse validated cached) file rows and branch dependency graph.
+	fileRows, cg, err := loadBranchSnapshot(ctx, db, branchID)
 	if err != nil {
 		return res, err
 	}
-	symRows, err := db.LoadSymbolsForTrie(ctx, branchID)
-	if err != nil {
-		return res, err
-	}
-	trie := parser.NewSymbolTrie()
-	trie.ReplaceAll(symRows)
 
 	anchorSymbols := map[int64]store.SymbolTrieRow{}
 	anchorFiles := map[int64]bool{}
-	fileIDByPath := map[string]store.FileHashRow{}
+	fileIDByPath := fileRows
 	for _, f := range fileRows {
-		fileIDByPath[f.Path] = f
 		fl := strings.ToLower(f.Path)
 		if qLower != "" && strings.Contains(qLower, fl) && strings.Contains(f.Path, ".") {
 			anchorFiles[f.ID] = true
@@ -123,10 +193,18 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	}
 
 	for _, kw := range keywords {
-		for _, r := range trie.GetExact(kw) {
+		exact, err := db.FindSymbolsExactOnBranch(ctx, branchID, kw)
+		if err != nil {
+			return res, err
+		}
+		for _, r := range exact {
 			anchorSymbols[r.ID] = r
 		}
-		for _, r := range trie.SearchPrefix(kw, 5) {
+		prefixed, err := db.SearchSymbolsPrefixOnBranch(ctx, branchID, kw, 5)
+		if err != nil {
+			return res, err
+		}
+		for _, r := range prefixed {
 			anchorSymbols[r.ID] = r
 		}
 		hits, err := db.SearchSymbolsFTSOnBranch(ctx, branchID, kw, 10)
@@ -137,12 +215,6 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		}
 	}
 
-	// Build graph for BFS expansion.
-	gd, err := db.LoadBranchGraph(ctx, branchID)
-	if err != nil {
-		return res, err
-	}
-	cg := graph.Build(gd)
 	// Smart grep fallback: run ONLY when the query has exact literal patterns
 	// (quoted text, ENV_VAR, error code, dotted config key) OR when AST/FTS5 missed completely.
 	litTerms := DetectLiteralTerms(query)
@@ -168,15 +240,6 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		}
 	}
 
-	if len(anchorSymbols) == 0 && len(anchorFiles) == 0 {
-		// Fallback: all files if query has no keyword match at all.
-		for _, f := range fileRows {
-			anchorFiles[f.ID] = true
-			if len(anchorFiles) >= 5 {
-				break
-			}
-		}
-	}
 	// Files of anchor symbols are also anchors for BFS.
 	for _, s := range anchorSymbols {
 		anchorFiles[s.FileID] = true
@@ -192,11 +255,46 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		}
 	}
 
-	makeFileCandidate := func(fid int64, prio float64) ContextCandidate {
+	symCache := map[int64][]store.SymbolTrieRow{}
+	fileSymbols := func(fid int64) ([]store.SymbolTrieRow, error) {
+		if rows, ok := symCache[fid]; ok {
+			return rows, nil
+		}
+		rows, err := db.ListSymbolsForFile(ctx, fid)
+		if err != nil {
+			return nil, err
+		}
+		symCache[fid] = rows
+		return rows, nil
+	}
+
+	indexedFileTokens := func(fid int64) int {
+		f, ok := cg.FilesByID[fid]
+		if !ok || f.Path == "" {
+			return 0
+		}
+		row, ok := fileRows[f.Path]
+		if !ok {
+			return 0
+		}
+		if row.TokenCount > 0 {
+			return row.TokenCount
+		}
+		if row.SizeBytes > 0 {
+			return int((row.SizeBytes + 3) / 4)
+		}
+		return 0
+	}
+
+	makeFileCandidate := func(fid int64, prio float64) (ContextCandidate, error) {
 		f := cg.FilesByID[fid]
+		syms, err := fileSymbols(fid)
+		if err != nil {
+			return ContextCandidate{}, err
+		}
 		if includeCode {
 			full := readWholeFile(repoRoot, f.Path)
-			sig := signatureDigest(symRows, fid)
+			sig := signatureDigest(syms, fid)
 			if sig == "" {
 				sig = full
 			}
@@ -211,16 +309,15 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 				FullTokens:    ft,
 				SigTokens:     CountTokens(sig).Tokens,
 				Priority:      prio,
-			}
+			}, nil
 		}
-		// Map mode: raw bytes are counted only for the local savings baseline and
-		// never placed in prompt candidates.
-		addFileTokens(fid, CountTokens(readWholeFile(repoRoot, f.Path)).Tokens)
-		digest := fileMapDigest(symRows, fid, 25)
+		// Map mode: use indexed token counts for the savings baseline without reading raw files.
+		addFileTokens(fid, indexedFileTokens(fid))
+		digest := fileMapDigest(syms, fid, 25)
 		if digest == "" {
 			digest = "(no indexed symbols — read file directly if needed)"
 		}
-		shortDigest := fileMapDigest(symRows, fid, 8)
+		shortDigest := fileMapDigest(syms, fid, 8)
 		if shortDigest == "" {
 			shortDigest = digest
 		}
@@ -233,15 +330,17 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			FullTokens:    CountTokens(digest).Tokens,
 			SigTokens:     CountTokens(shortDigest).Tokens,
 			Priority:      prio,
-		}
+		}, nil
 	}
 
 	// Anchor symbols (priority 100).
+	symKindByID := map[int64]string{}
 	for _, s := range anchorSymbols {
 		if seenSymbol[s.ID] {
 			continue
 		}
 		seenSymbol[s.ID] = true
+		symKindByID[s.ID] = s.Kind
 		var cand ContextCandidate
 		if includeCode {
 			full := readSymbolLines(repoRoot, s)
@@ -301,7 +400,11 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			continue
 		}
 		seenFile[fid] = true
-		candidates = append(candidates, makeFileCandidate(fid, 100))
+		cand, err := makeFileCandidate(fid, 100)
+		if err != nil {
+			return res, err
+		}
+		candidates = append(candidates, cand)
 		res.Anchors = append(res.Anchors, f.Path)
 	}
 
@@ -350,7 +453,35 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			continue
 		}
 		seenFile[fid] = true
-		candidates = append(candidates, makeFileCandidate(fid, neighborPriority[fid]))
+		cand, err := makeFileCandidate(fid, neighborPriority[fid])
+		if err != nil {
+			return res, err
+		}
+		candidates = append(candidates, cand)
+	}
+
+	// Contract-first discovery: pull schema/interface/types files living in the
+	// same directory as touched anchors or depth-1 neighbors (capped at 4).
+	touchedDirs := map[string]bool{}
+	for fid := range anchorFiles {
+		if f, ok := cg.FilesByID[fid]; ok {
+			touchedDirs[filepath.ToSlash(filepath.Dir(f.Path))] = true
+		}
+	}
+	for fid, prio := range neighborPriority {
+		if prio >= 75 {
+			if f, ok := cg.FilesByID[fid]; ok {
+				touchedDirs[filepath.ToSlash(filepath.Dir(f.Path))] = true
+			}
+		}
+	}
+	for _, fid := range contractFileIDsForTouchedDirs(cg, touchedDirs, seenFile, 4) {
+		seenFile[fid] = true
+		cand, err := makeFileCandidate(fid, contractFilePriority)
+		if err != nil {
+			return res, err
+		}
+		candidates = append(candidates, cand)
 	}
 
 	// Knowledge-graph-guided memory & LLM wiki injection:
@@ -379,7 +510,7 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 						continue
 					}
 					seenMemory[n.ID] = true
-					candidates = append(candidates, memoryCandidateWithPriority(n, 65))
+					candidates = append(candidates, memoryCandidateWithPriority(n, memoryPriority(n, 65)))
 				}
 			}
 		}
@@ -394,16 +525,17 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		}
 	}
 	if len(graphModules) > 0 {
-		if allNotes, err := db.ListMemoryNotes(ctx, 100); err == nil {
-			for _, n := range allNotes {
-				if seenMemory[n.ID] || n.TargetPath == "" {
+		modList := make([]string, 0, len(graphModules))
+		for m := range graphModules {
+			modList = append(modList, m)
+		}
+		if modNotes, err := db.ListMemoryForModules(ctx, modList); err == nil {
+			for _, n := range modNotes {
+				if seenMemory[n.ID] {
 					continue
 				}
-				tl := strings.ToLower(n.TargetPath)
-				if graphModules[tl] || graphModules[strings.ToLower(filepath.Base(tl))] {
-					seenMemory[n.ID] = true
-					candidates = append(candidates, memoryCandidateWithPriority(n, 65))
-				}
+				seenMemory[n.ID] = true
+				candidates = append(candidates, memoryCandidateWithPriority(n, memoryPriority(n, 65)))
 			}
 		}
 	}
@@ -421,9 +553,13 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 				continue
 			}
 			seenMemory[n.ID] = true
-			candidates = append(candidates, memoryCandidateWithPriority(n, 60))
+			candidates = append(candidates, memoryCandidateWithPriority(n, memoryPriority(n, 60)))
 		}
 	}
+	// Boost already-matched code candidates touched in working tree or recent commits.
+	// Never adds unrelated dirty files and keeps boosts strictly inside each priority tier.
+	applyRecencyBoosts(ctx, db, repoRoot, cg, candidates)
+
 	// Fixed PM Briefing (full wiki index, current state, top decisions) is packed
 	// first and pinned at the front of the prompt so code can never crowd it out.
 	briefingItems, briefingUsed := buildBriefing(repoRoot, budget)
@@ -431,18 +567,12 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	if restBudget < 0 {
 		restBudget = 0
 	}
-	rp, rused := PackGreedy(candidates, restBudget)
+	rp, rused := packContractFirst(candidates, restBudget, symKindByID, cg)
 	packed := make([]PackedItem, 0, len(briefingItems)+len(rp))
 	packed = append(packed, briefingItems...)
 	packed = append(packed, rp...)
 	res.Packed = reorderPacked(packed, cg)
 	res.UsedTokens = briefingUsed + rused
-
-	repoBaseline := 0
-	for _, t := range baselineByFile {
-		repoBaseline += t
-	}
-	res.RepoBaselineTokens = repoBaseline
 
 	// Realistic grep-first baseline: count full raw tokens ONLY for the core
 	// anchor files (Priority >= 100, capped at top 6), matching what a smart AI
@@ -459,10 +589,9 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			coreByFile[fid] = t
 			return
 		}
-		if f, ok := cg.FilesByID[fid]; ok && f.Path != "" {
-			if raw, rerr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(f.Path))); rerr == nil {
-				coreByFile[fid] = CountTokens(string(raw)).Tokens
-			}
+		if t := indexedFileTokens(fid); t > 0 {
+			coreByFile[fid] = t
+			addFileTokens(fid, t)
 		}
 	}
 	for _, p := range res.Packed {
@@ -477,6 +606,12 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			}
 		}
 	}
+
+	repoBaseline := 0
+	for _, t := range baselineByFile {
+		repoBaseline += t
+	}
+	res.RepoBaselineTokens = repoBaseline
 	if !includeCode {
 		// Exact budget guard over the rendered map (briefing headers, code map,
 		// grep lines and next-step footer all counted). Never drops briefing.
@@ -542,8 +677,19 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	return res, nil
 }
 
+func memoryPriority(n store.MemoryNote, base float64) float64 {
+	if n.NoteKind == "rejected" && base < 70 {
+		return 70
+	}
+	return base
+}
+
 func memoryCandidateWithPriority(n store.MemoryNote, prio float64) ContextCandidate {
-	full := "# " + n.Title + "\n\n" + n.Body
+	title := n.Title
+	if n.NoteKind == "rejected" && !strings.HasPrefix(strings.ToUpper(title), "[AVOID]") {
+		title = "[AVOID] " + title
+	}
+	full := "# " + title + "\n\n" + n.Body
 	// Keep a compact summary fallback so a large wiki doc never crowds out code!
 	sig := full
 	if len(sig) > 600 {
@@ -634,7 +780,7 @@ func buildPrompt(query string, packed []PackedItem) string {
 		sb.WriteString("\n```\n\n")
 	}
 	if codeCount == 0 {
-		sb.WriteString("(no matching code context)\n\n")
+		sb.WriteString("(no matching indexed code context — no unrelated files were added; refine with a symbol or file name)\n\n")
 	}
 	sb.WriteString("## Team Decisions\n")
 	memCount := 0

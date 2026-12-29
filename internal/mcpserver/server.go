@@ -267,8 +267,9 @@ func (e *engine) ensureReadyLocked(ctx context.Context) error {
 		// Reload includes the new branch before syncing.
 		if gc != nil {
 			if commits, cerr := gc.ListCommits(200); cerr == nil {
+				recs := make([]store.CommitRecord, 0, len(commits))
 				for _, c := range commits {
-					_ = e.db.UpsertCommit(ctx, store.CommitRecord{
+					rec := store.CommitRecord{
 						SHA:          c.SHA,
 						BranchName:   branchName,
 						AuthorName:   c.AuthorName,
@@ -277,8 +278,11 @@ func (e *engine) ensureReadyLocked(ctx context.Context) error {
 						ParentSHAs:   c.ParentSHAs,
 						FilesChanged: c.FilesChanged,
 						CommittedAt:  c.CommittedAt,
-					})
+					}
+					_ = e.db.UpsertCommit(ctx, rec)
+					recs = append(recs, rec)
 				}
+				_, _ = memory.IngestRevertedCommits(ctx, e.db, e.cosDir, recs)
 			}
 		}
 	} else {

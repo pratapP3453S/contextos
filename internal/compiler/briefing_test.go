@@ -110,6 +110,23 @@ func TestBuildBriefingFillsCommitIntentsAfterFewerADRs(t *testing.T) {
 	}
 }
 
+func TestTopDecisionBulletsPrioritizesAndCapsRejected(t *testing.T) {
+	raw := "## Avoid / Rejected Approaches\n" +
+		"- Avoid 1\n- Avoid 2\n- Avoid 3\n- Avoid 4\n\n" +
+		"## Architecture Decisions (ADRs)\n- ADR 1\n\n" +
+		"## Recent Commit Intents\n- Intent 1\n"
+	got := topDecisionBullets(raw, 10)
+	if len(got) != 5 {
+		t.Fatalf("expected 3 rejected + 1 ADR + 1 intent = 5, got %+v", got)
+	}
+	if got[0] != "[AVOID] Avoid 1" || got[1] != "[AVOID] Avoid 2" || got[2] != "[AVOID] Avoid 3" {
+		t.Fatalf("expected capped [AVOID] entries first, got %+v", got)
+	}
+	if got[3] != "ADR 1" || got[4] != "Intent 1" {
+		t.Fatalf("unexpected order after rejected entries: %+v", got)
+	}
+}
+
 func TestBuildBriefingBudgetSafety(t *testing.T) {
 	// Missing wiki files -> empty briefing, zero tokens.
 	items, used := buildBriefing(t.TempDir(), 8000)

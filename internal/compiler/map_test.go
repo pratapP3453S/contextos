@@ -100,3 +100,76 @@ func TestBuildContextMapOmitsRawBodiesAndKeepsBriefing(t *testing.T) {
 		t.Fatalf("expected positive baseline/touched/savings in map mode, got baseline=%d touched=%d saved=%.1f (used=%d)", res.BaselineTokens, res.TouchedFiles, res.SavedPercent, res.UsedTokens)
 	}
 }
+
+func TestBuildContextMapSkipsRawFileReadsForBaseline(t *testing.T) {
+	repo := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filler := strings.Repeat("\t// filler line so full file is larger than map entry\n", 80)
+	write("report.go", "package main\n\n// BuildReport builds a summary.\nfunc BuildReport() string {\n"+filler+"\treturn \"ok\"\n}\n")
+	write("handler.go", "package main\n\nfunc HandleReport() string {\n\treturn BuildReport()\n}\n")
+
+	db, err := store.Open(filepath.Join(repo, ".cos", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	branchID, _ := db.UpsertBranch(ctx, "main", "UNBORN", true)
+	if _, err := parser.SyncRepo(ctx, db, repo, branchID, config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ResolveEdges(ctx, branchID); err != nil {
+		t.Fatal(err)
+	}
+	hashes, err := db.ListFileHashes(ctx, branchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportRow := hashes["report.go"]
+	if reportRow.TokenCount <= 0 || reportRow.SizeBytes <= 0 {
+		t.Fatalf("expected positive indexed token_count/size_bytes, got %+v", reportRow)
+	}
+
+	// Remove source files so any raw file read in map mode would fail to populate BaselineTokens.
+	for _, rel := range []string{"report.go", "handler.go"} {
+		if err := os.Remove(filepath.Join(repo, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := BuildContextMap(ctx, db, repo, branchID, "how does BuildReport work", 8000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.BaselineTokens != reportRow.TokenCount {
+		t.Fatalf("expected BaselineTokens=%d from index, got %d", reportRow.TokenCount, res.BaselineTokens)
+	}
+	if res.TouchedFiles != 1 || res.SavedPercent <= 0 {
+		t.Fatalf("expected TouchedFiles=1 and positive SavedPercent, got touched=%d saved=%.1f (used=%d base=%d)",
+			res.TouchedFiles, res.SavedPercent, res.UsedTokens, res.BaselineTokens)
+	}
+	if res.RepoBaselineTokens <= 0 {
+		t.Fatalf("expected RepoBaselineTokens > 0 from neighbor index, got %d", res.RepoBaselineTokens)
+	}
+
+	// Fallback: when token_count is 0 (legacy row), estimate from size_bytes without disk reads.
+	if _, err := db.SQL.ExecContext(ctx, `UPDATE files SET token_count = 0`); err != nil {
+		t.Fatal(err)
+	}
+	fallbackRes, err := BuildContextMap(ctx, db, repo, branchID, "how does BuildReport work", 8000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFallback := int((reportRow.SizeBytes + 3) / 4)
+	if fallbackRes.BaselineTokens != wantFallback {
+		t.Fatalf("expected fallback BaselineTokens=%d from size_bytes, got %d", wantFallback, fallbackRes.BaselineTokens)
+	}
+}

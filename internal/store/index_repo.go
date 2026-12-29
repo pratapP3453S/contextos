@@ -42,13 +42,14 @@ type ParsedEdgeRecord struct {
 	DstRawName        string
 }
 
-// FileHashRow is a lightweight file row used to skip unchanged files.
+// FileHashRow is a lightweight file row used to skip unchanged files and estimate baseline tokens.
 type FileHashRow struct {
 	ID          int64
 	Path        string
 	Language    string
 	ContentHash string
 	SizeBytes   int64
+	TokenCount  int
 }
 
 // SymbolTrieRow is the data loaded into the Radix Trie.
@@ -73,8 +74,8 @@ type SymbolSearchHit struct {
 
 // ListFileHashes returns existing file rows for a branch keyed by path.
 func (d *DB) ListFileHashes(ctx context.Context, branchID string) (map[string]FileHashRow, error) {
-	rows, err := d.SQL.QueryContext(ctx,
-		`SELECT id, path, language, content_hash, size_bytes FROM files WHERE branch_id = ?`, branchID)
+	rows, err := d.reader().QueryContext(ctx,
+		`SELECT id, path, language, content_hash, size_bytes, token_count FROM files WHERE branch_id = ?`, branchID)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +83,7 @@ func (d *DB) ListFileHashes(ctx context.Context, branchID string) (map[string]Fi
 	out := map[string]FileHashRow{}
 	for rows.Next() {
 		var r FileHashRow
-		if err := rows.Scan(&r.ID, &r.Path, &r.Language, &r.ContentHash, &r.SizeBytes); err != nil {
+		if err := rows.Scan(&r.ID, &r.Path, &r.Language, &r.ContentHash, &r.SizeBytes, &r.TokenCount); err != nil {
 			return nil, err
 		}
 		out[r.Path] = r
@@ -243,16 +244,7 @@ func (d *DB) DeleteMissingFiles(ctx context.Context, branchID string, keepPaths 
 	return deleted, err
 }
 
-// LoadSymbolsForTrie loads all symbols for a branch with their file paths.
-func (d *DB) LoadSymbolsForTrie(ctx context.Context, branchID string) ([]SymbolTrieRow, error) {
-	rows, err := d.SQL.QueryContext(ctx,
-		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
-		 FROM symbols s JOIN files f ON f.id = s.file_id
-		 WHERE f.branch_id = ? ORDER BY s.id`, branchID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func scanSymbolTrieRows(rows *sql.Rows) ([]SymbolTrieRow, error) {
 	var out []SymbolTrieRow
 	for rows.Next() {
 		var r SymbolTrieRow
@@ -262,6 +254,95 @@ func (d *DB) LoadSymbolsForTrie(ctx context.Context, branchID string) ([]SymbolT
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// LoadSymbolsForTrie loads all symbols for a branch with their file paths.
+func (d *DB) LoadSymbolsForTrie(ctx context.Context, branchID string) ([]SymbolTrieRow, error) {
+	rows, err := d.reader().QueryContext(ctx,
+		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
+		 FROM symbols s JOIN files f ON f.id = s.file_id
+		 WHERE f.branch_id = ? ORDER BY s.id`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSymbolTrieRows(rows)
+}
+
+// ListSymbolsForFile loads all symbols for a single file ordered by id.
+func (d *DB) ListSymbolsForFile(ctx context.Context, fileID int64) ([]SymbolTrieRow, error) {
+	rows, err := d.reader().QueryContext(ctx,
+		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
+		 FROM symbols s JOIN files f ON f.id = s.file_id
+		 WHERE s.file_id = ? ORDER BY s.id`, fileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSymbolTrieRows(rows)
+}
+
+// FindSymbolsExactOnBranch returns symbols whose name or qualified_name matches
+// name case-insensitively, scoped to branchID when non-empty.
+func (d *DB) FindSymbolsExactOnBranch(ctx context.Context, branchID, name string) ([]SymbolTrieRow, error) {
+	key := strings.ToLower(name)
+	if key == "" {
+		return nil, nil
+	}
+	q := `SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
+		 FROM symbols s JOIN files f ON f.id = s.file_id
+		 WHERE s.id IN (
+			SELECT id FROM symbols WHERE LOWER(qualified_name) = ?
+			UNION
+			SELECT id FROM symbols WHERE LOWER(name) = ?
+		 )`
+	args := []any{key, key}
+	if branchID != "" {
+		q += ` AND f.branch_id = ?`
+		args = append(args, branchID)
+	}
+	q += ` ORDER BY LOWER(s.qualified_name), s.id`
+	rows, err := d.reader().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSymbolTrieRows(rows)
+}
+
+// SearchSymbolsPrefixOnBranch returns up to limit symbols whose name or
+// qualified_name starts with prefix (case-insensitive, literal match), scoped
+// to branchID when non-empty.
+func (d *DB) SearchSymbolsPrefixOnBranch(ctx context.Context, branchID, prefix string, limit int) ([]SymbolTrieRow, error) {
+	key := strings.ToLower(prefix)
+	if key == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	// U+10FFFF bounds all valid UTF-8 strings sharing key without LIKE wildcard escaping.
+	upper := key + "\U0010ffff"
+	q := `SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.signature, s.docstring, f.path, s.start_line, s.end_line
+		 FROM symbols s JOIN files f ON f.id = s.file_id
+		 WHERE s.id IN (
+			SELECT id FROM symbols WHERE LOWER(qualified_name) >= ? AND LOWER(qualified_name) <= ?
+			UNION
+			SELECT id FROM symbols WHERE LOWER(name) >= ? AND LOWER(name) <= ?
+		 )`
+	args := []any{key, upper, key, upper}
+	if branchID != "" {
+		q += ` AND f.branch_id = ?`
+		args = append(args, branchID)
+	}
+	q += ` ORDER BY LOWER(s.qualified_name), s.id LIMIT ?`
+	args = append(args, limit)
+	rows, err := d.reader().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSymbolTrieRows(rows)
 }
 
 // sanitizeFTSTokens turns arbitrary query text into a safe FTS5 MATCH query.
@@ -305,7 +386,7 @@ func (d *DB) SearchSymbolsFTSOnBranch(ctx context.Context, branchID, query strin
 	}
 	q += ` ORDER BY score LIMIT ?`
 	args = append(args, limit)
-	rows, err := d.SQL.QueryContext(ctx, q, args...)
+	rows, err := d.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

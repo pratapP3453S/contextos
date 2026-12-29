@@ -80,7 +80,7 @@ func (d *DB) ListCommitsForFile(ctx context.Context, relPath string, limit int) 
 		limit = 10
 	}
 	like := `%"` + relPath + `"%`
-	rows, err := d.SQL.QueryContext(ctx,
+	rows, err := d.reader().QueryContext(ctx,
 		`SELECT sha, author_name, author_email, message, parent_shas, files_changed, committed_at
 		 FROM commits WHERE files_changed LIKE ? ORDER BY committed_at DESC LIMIT ?`, like, limit*3)
 	if err != nil {
@@ -119,7 +119,7 @@ func (d *DB) ListRecentCommits(ctx context.Context, limit int) ([]CommitRecord, 
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := d.SQL.QueryContext(ctx,
+	rows, err := d.reader().QueryContext(ctx,
 		`SELECT sha, author_name, author_email, message, parent_shas, files_changed, committed_at
 		 FROM commits ORDER BY committed_at DESC LIMIT ?`, limit)
 	if err != nil {
@@ -320,11 +320,17 @@ func nullIfZero(v int64) any {
 	return v
 }
 
-// LoadBranchGraph reads files, symbols and edges for a branch.
+// LoadBranchGraph reads files, symbols and edges for a branch from a single
+// WAL read-only snapshot so concurrent writers cannot produce a torn graph.
 func (d *DB) LoadBranchGraph(ctx context.Context, branchID string) (GraphData, error) {
 	var gd GraphData
+	tx, err := d.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return gd, err
+	}
+	defer tx.Rollback()
 
-	frows, err := d.SQL.QueryContext(ctx, `SELECT id, path, language FROM files WHERE branch_id = ? ORDER BY id`, branchID)
+	frows, err := tx.QueryContext(ctx, `SELECT id, path, language FROM files WHERE branch_id = ? ORDER BY id`, branchID)
 	if err != nil {
 		return gd, err
 	}
@@ -337,8 +343,11 @@ func (d *DB) LoadBranchGraph(ctx context.Context, branchID string) (GraphData, e
 		gd.Files = append(gd.Files, f)
 	}
 	frows.Close()
+	if err := frows.Err(); err != nil {
+		return gd, err
+	}
 
-	srows, err := d.SQL.QueryContext(ctx,
+	srows, err := tx.QueryContext(ctx,
 		`SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line
 		 FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.branch_id = ? ORDER BY s.id`, branchID)
 	if err != nil {
@@ -353,8 +362,11 @@ func (d *DB) LoadBranchGraph(ctx context.Context, branchID string) (GraphData, e
 		gd.Symbols = append(gd.Symbols, s)
 	}
 	srows.Close()
+	if err := srows.Err(); err != nil {
+		return gd, err
+	}
 
-	erows, err := d.SQL.QueryContext(ctx,
+	erows, err := tx.QueryContext(ctx,
 		`SELECT id, COALESCE(src_file_id,0), COALESCE(dst_file_id,0), COALESCE(src_symbol_id,0), COALESCE(dst_symbol_id,0), edge_kind, dst_raw_name
 		 FROM edges WHERE branch_id = ? ORDER BY id`, branchID)
 	if err != nil {

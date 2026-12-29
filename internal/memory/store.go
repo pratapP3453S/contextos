@@ -11,17 +11,119 @@ import (
 
 	"github.com/pratapP3453S/contextos/internal/llm"
 	"github.com/pratapP3453S/contextos/internal/store"
+	"go.yaml.in/yaml/v3"
 )
+
+type noteFrontmatter struct {
+	Kind       string `yaml:"kind,omitempty"`
+	CommitSHA  string `yaml:"commit_sha,omitempty"`
+	Title      string `yaml:"title,omitempty"`
+	TargetPath string `yaml:"target_path,omitempty"`
+	TargetSym  string `yaml:"target_sym,omitempty"`
+	Source     string `yaml:"source,omitempty"`
+	Status     string `yaml:"status,omitempty"`
+}
 
 // CommitIntentInput is the data for a commit note file.
 type CommitIntentInput struct {
 	SHA        string
+	Kind       string // optional: defaults to "commit_intent"; use "rejected" for reverted-commit lessons
 	Title      string
 	Body       string
 	TargetPath string
 	TargetSym  string
 	Source     string
 	Status     string
+}
+
+// DecisionInput is the data for a shared decision or rejected-approach note under .cos/memory/decisions/.
+type DecisionInput struct {
+	Slug       string
+	Kind       string // "adr" (default) or "rejected"
+	Title      string
+	Body       string
+	TargetPath string
+	TargetSym  string
+	Source     string
+	Status     string
+}
+
+// NormalizeDecisionKind validates and normalizes a decision note kind.
+func NormalizeDecisionKind(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "adr", "decision":
+		return "adr", nil
+	case "rejected", "avoid", "lesson":
+		return "rejected", nil
+	default:
+		return "", errors.New(`invalid kind (allowed: "adr", "rejected")`)
+	}
+}
+
+// WriteDecision writes .cos/memory/decisions/{Slug}.md atomically with valid YAML
+// frontmatter and upserts the matching memory_notes + memory_fts rows.
+func WriteDecision(ctx context.Context, db *store.DB, cosDir string, in DecisionInput) (string, error) {
+	if strings.TrimSpace(in.Slug) == "" {
+		return "", errors.New("decision slug is required")
+	}
+	kind, err := NormalizeDecisionKind(in.Kind)
+	if err != nil {
+		return "", err
+	}
+	source := strings.TrimSpace(in.Source)
+	if source == "" {
+		source = "human"
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = "active"
+	}
+	dir := filepath.Join(cosDir, "memory", "decisions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	fm := noteFrontmatter{
+		Kind:       kind,
+		Title:      oneLine(in.Title),
+		TargetPath: filepath.ToSlash(strings.TrimSpace(in.TargetPath)),
+		TargetSym:  strings.TrimSpace(in.TargetSym),
+		Source:     source,
+		Status:     status,
+	}
+	fmBytes, err := yaml.Marshal(&fm)
+	if err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	sb.Write(fmBytes)
+	if len(fmBytes) > 0 && fmBytes[len(fmBytes)-1] != '\n' {
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("---\n\n")
+	sb.WriteString(strings.TrimSpace(in.Body))
+	sb.WriteString("\n")
+	diskPath := filepath.Join(dir, in.Slug+".md")
+	if err := writeAtomic(diskPath, []byte(sb.String())); err != nil {
+		return "", err
+	}
+	now := time.Now().UnixMilli()
+	note := store.MemoryNote{
+		NoteKind:   kind,
+		Title:      strings.TrimSpace(in.Title),
+		Body:       strings.TrimSpace(in.Body),
+		FilePath:   ".cos/memory/decisions/" + in.Slug + ".md",
+		TargetPath: fm.TargetPath,
+		TargetSym:  fm.TargetSym,
+		Source:     source,
+		Status:     status,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if _, err := db.UpsertMemoryNote(ctx, note); err != nil {
+		return "", err
+	}
+	return diskPath, nil
 }
 
 // WriteCommitIntent writes .cos/memory/commits/{SHA}.md atomically and upserts
@@ -42,19 +144,29 @@ func WriteCommitIntent(ctx context.Context, db *store.DB, cosDir string, in Comm
 	if status == "" {
 		status = "active"
 	}
+	kind := strings.TrimSpace(in.Kind)
+	if kind == "" {
+		kind = "commit_intent"
+	}
+	fm := noteFrontmatter{
+		Kind:       kind,
+		CommitSHA:  in.SHA,
+		Title:      oneLine(in.Title),
+		TargetPath: filepath.ToSlash(in.TargetPath),
+		TargetSym:  in.TargetSym,
+		Source:     source,
+		Status:     status,
+	}
+	fmBytes, err := yaml.Marshal(&fm)
+	if err != nil {
+		return "", err
+	}
 	var sb strings.Builder
 	sb.WriteString("---\n")
-	sb.WriteString("kind: commit_intent\n")
-	sb.WriteString("commit_sha: " + in.SHA + "\n")
-	sb.WriteString("title: " + oneLine(in.Title) + "\n")
-	if in.TargetPath != "" {
-		sb.WriteString("target_path: " + filepath.ToSlash(in.TargetPath) + "\n")
+	sb.Write(fmBytes)
+	if len(fmBytes) > 0 && fmBytes[len(fmBytes)-1] != '\n' {
+		sb.WriteByte('\n')
 	}
-	if in.TargetSym != "" {
-		sb.WriteString("target_sym: " + in.TargetSym + "\n")
-	}
-	sb.WriteString("source: " + source + "\n")
-	sb.WriteString("status: " + status + "\n")
 	sb.WriteString("---\n\n")
 	sb.WriteString(strings.TrimSpace(in.Body))
 	sb.WriteString("\n")
@@ -66,7 +178,7 @@ func WriteCommitIntent(ctx context.Context, db *store.DB, cosDir string, in Comm
 
 	now := time.Now().UnixMilli()
 	note := store.MemoryNote{
-		NoteKind:   "commit_intent",
+		NoteKind:   kind,
 		Title:      in.Title,
 		Body:       strings.TrimSpace(in.Body),
 		FilePath:   ".cos/memory/commits/" + in.SHA + ".md",
@@ -125,46 +237,25 @@ func ParseFile(path string) (store.MemoryNote, error) {
 		Status:   "active",
 	}
 
-	if strings.HasPrefix(trimmed, "---\n") {
-		rest := trimmed[4:]
-		end := strings.Index(rest, "\n---")
-		if end >= 0 {
-			front := rest[:end]
-			body := rest[end+4:]
-			body = strings.TrimPrefix(body, "\n")
-			for _, line := range strings.Split(front, "\n") {
-				idx := strings.Index(line, ":")
-				if idx <= 0 {
-					continue
-				}
-				key := strings.TrimSpace(line[:idx])
-				val := strings.TrimSpace(line[idx+1:])
-				switch key {
-				case "kind":
-					if val != "" {
-						note.NoteKind = val
-					}
-				case "commit_sha":
-					note.CommitSHA = val
-				case "title":
-					note.Title = val
-				case "target_path":
-					note.TargetPath = val
-				case "target_sym":
-					note.TargetSym = val
-				case "source":
-					if val != "" {
-						note.Source = val
-					}
-				case "status":
-					if val != "" {
-						note.Status = val
-					}
-				}
+	if front, body, ok := splitFrontmatter(trimmed); ok {
+		var fm noteFrontmatter
+		if err := yaml.Unmarshal([]byte(front), &fm); err == nil {
+			if fm.Kind != "" {
+				note.NoteKind = strings.TrimSpace(fm.Kind)
+			}
+			note.CommitSHA = strings.TrimSpace(fm.CommitSHA)
+			note.Title = strings.TrimSpace(fm.Title)
+			note.TargetPath = strings.TrimSpace(fm.TargetPath)
+			note.TargetSym = strings.TrimSpace(fm.TargetSym)
+			if fm.Source != "" {
+				note.Source = strings.TrimSpace(fm.Source)
+			}
+			if fm.Status != "" {
+				note.Status = strings.TrimSpace(fm.Status)
 			}
 			note.Body = strings.TrimSpace(body)
 		} else {
-			note.Body = strings.TrimSpace(trimmed)
+			return store.MemoryNote{}, err
 		}
 	} else {
 		note.Body = strings.TrimSpace(content)
@@ -187,6 +278,36 @@ func ParseFile(path string) (store.MemoryNote, error) {
 		// Plain decisions files.
 	}
 	return note, nil
+}
+
+// splitFrontmatter extracts a YAML frontmatter block fenced by standalone "---"
+// lines without clipping on "---" appearing inside YAML values.
+func splitFrontmatter(s string) (front, body string, ok bool) {
+	if !strings.HasPrefix(s, "---\n") {
+		return "", "", false
+	}
+	rest := s[4:]
+	pos := 0
+	for pos <= len(rest) {
+		nl := strings.IndexByte(rest[pos:], '\n')
+		var line string
+		var next int
+		if nl < 0 {
+			line = rest[pos:]
+			next = len(rest)
+		} else {
+			line = rest[pos : pos+nl]
+			next = pos + nl + 1
+		}
+		if strings.TrimSpace(line) == "---" {
+			return rest[:pos], rest[next:], true
+		}
+		if nl < 0 {
+			break
+		}
+		pos = next
+	}
+	return "", "", false
 }
 
 // SyncDir scans .cos/memory/decisions and .cos/memory/commits and upserts all
@@ -236,6 +357,84 @@ func SyncDir(ctx context.Context, db *store.DB, cosDir string) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+// ParseRevertCommit extracts the reverted subject and optional commit SHA from
+// a standard Git revert commit message.
+func ParseRevertCommit(msg string) (subject, revertedSHA string, ok bool) {
+	lines := strings.Split(strings.ReplaceAll(msg, "\r\n", "\n"), "\n")
+	if len(lines) == 0 {
+		return "", "", false
+	}
+	first := strings.TrimSpace(lines[0])
+	if !strings.HasPrefix(first, `Revert "`) && !strings.HasPrefix(first, `Revert '`) {
+		return "", "", false
+	}
+	for _, ln := range lines[1:] {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "This reverts commit ") {
+			sha := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(t, "This reverts commit ")), ".")
+			revertedSHA = sha
+			break
+		}
+	}
+	return first, revertedSHA, true
+}
+
+// IngestRevertedCommits records reverted commits as note_kind="rejected"
+// lessons with zero AI tokens. Existing notes (human or auto) are never overwritten.
+func IngestRevertedCommits(ctx context.Context, db *store.DB, cosDir string, commits []store.CommitRecord) (int, error) {
+	if db == nil || len(commits) == 0 {
+		return 0, nil
+	}
+	added := 0
+	for _, c := range commits {
+		if c.SHA == "" {
+			continue
+		}
+		subj, revSHA, isRevert := ParseRevertCommit(c.Message)
+		if !isRevert {
+			continue
+		}
+		diskPath := filepath.Join(cosDir, "memory", "commits", c.SHA+".md")
+		if _, err := os.Stat(diskPath); err == nil {
+			continue
+		}
+		if _, err := db.GetMemoryByCommit(ctx, c.SHA); err == nil {
+			continue
+		}
+		target := ""
+		if len(c.FilesChanged) > 0 {
+			target = filepath.ToSlash(c.FilesChanged[0])
+		}
+		body := "Approach was reverted in commit " + shortSHA(c.SHA) + "."
+		if revSHA != "" {
+			body = "Reverted commit " + shortSHA(revSHA) + " (via " + shortSHA(c.SHA) + "); do not reapply blindly without understanding why it failed."
+		}
+		if len(c.FilesChanged) > 1 {
+			body += " Files: " + strings.Join(c.FilesChanged[:min(5, len(c.FilesChanged))], ", ") + "."
+		}
+		if _, err := WriteCommitIntent(ctx, db, cosDir, CommitIntentInput{
+			SHA:        c.SHA,
+			Kind:       "rejected",
+			Title:      subj,
+			Body:       body,
+			TargetPath: target,
+			Source:     "git_revert",
+			Status:     "active",
+		}); err != nil {
+			return added, err
+		}
+		added++
+	}
+	return added, nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
 }
 
 // DraftCommitAndIntent asks the LLM for a commit message and an intent note.

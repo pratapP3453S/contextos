@@ -50,3 +50,30 @@ func TestMemoryRepoUpsertSearchDelete(t *testing.T) {
 		t.Fatalf("orphan memory_fts rows = %d", ftsCount)
 	}
 }
+
+func TestCountMemoryNotesWikiDocDistinctBase(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	for _, n := range []MemoryNote{
+		{NoteKind: "wiki_doc", Title: "Guide — A", Body: "a", FilePath: "context/guide.md#a", Source: "human", Status: "active", CreatedAt: 1, UpdatedAt: 1},
+		{NoteKind: "wiki_doc", Title: "Guide — B", Body: "b", FilePath: "context/guide.md#b", Source: "human", Status: "active", CreatedAt: 1, UpdatedAt: 1},
+		{NoteKind: "wiki_doc", Title: "Short", Body: "c", FilePath: "context/short.md", Source: "human", Status: "active", CreatedAt: 1, UpdatedAt: 1},
+		{NoteKind: "adr", Title: "ADR", Body: "d", FilePath: ".cos/memory/decisions/001.md", Source: "human", Status: "active", CreatedAt: 1, UpdatedAt: 1},
+	} {
+		if _, err := db.UpsertMemoryNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docs, err := db.CountMemoryNotes(ctx, "wiki_doc")
+	if err != nil || docs != 2 {
+		t.Fatalf("CountMemoryNotes(wiki_doc) = %d (err=%v), want 2", docs, err)
+	}
+	rows, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("ListMemoryNotesByKind(wiki_doc) = %d (err=%v), want 3", len(rows), err)
+	}
+	total, err := db.CountMemoryNotes(ctx, "")
+	if err != nil || total != 4 {
+		t.Fatalf("CountMemoryNotes(all) = %d (err=%v), want 4", total, err)
+	}
+}

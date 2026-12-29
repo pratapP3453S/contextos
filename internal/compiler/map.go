@@ -82,7 +82,7 @@ func renderMapPrompt(query string, packed []PackedItem, grepHits []GrepHit) stri
 		fmt.Fprintf(&sb, "\n### %s (%s)\n%s\n", p.Candidate.DisplayRef, role, strings.TrimSpace(p.Text))
 	}
 	if codeCount == 0 {
-		sb.WriteString("(no matching code map entries)\n")
+		sb.WriteString("(no matching indexed code map entries — no unrelated files were added; refine with a symbol/file name, pass files=[...], or use cos_search/cos_wiki)\n")
 	}
 
 	if len(grepHits) > 0 {

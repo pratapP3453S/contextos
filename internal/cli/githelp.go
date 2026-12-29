@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/pratapP3453S/contextos/internal/git"
+	"github.com/pratapP3453S/contextos/internal/memory"
 	"github.com/pratapP3453S/contextos/internal/store"
 )
 
@@ -16,8 +18,9 @@ func prepareBranch(ctx context.Context, repo string, db *store.DB) (store.Branch
 		if b, s, err := gc.CurrentBranchAndHEAD(); err == nil {
 			branchName, headSHA = b, s
 			if commits, cerr := gc.ListCommits(200); cerr == nil {
+				recs := make([]store.CommitRecord, 0, len(commits))
 				for _, c := range commits {
-					_ = db.UpsertCommit(ctx, store.CommitRecord{
+					rec := store.CommitRecord{
 						SHA:          c.SHA,
 						BranchName:   branchName,
 						AuthorName:   c.AuthorName,
@@ -26,8 +29,11 @@ func prepareBranch(ctx context.Context, repo string, db *store.DB) (store.Branch
 						ParentSHAs:   c.ParentSHAs,
 						FilesChanged: c.FilesChanged,
 						CommittedAt:  c.CommittedAt,
-					})
+					}
+					_ = db.UpsertCommit(ctx, rec)
+					recs = append(recs, rec)
 				}
+				_, _ = memory.IngestRevertedCommits(ctx, db, filepath.Join(repo, ".cos"), recs)
 			}
 		}
 	}

@@ -201,7 +201,7 @@ func fitWholeLines(s string, maxTokens int) string {
 }
 
 // topDecisionBullets extracts up to limit decision bullets from decisions.md,
-// putting ADRs first, then recent commit intents / other decision bullets.
+// putting up to 3 rejected/avoid lessons first, then ADRs, then recent commit intents.
 // "Human Context Docs" link lists and placeholder lines are skipped.
 func topDecisionBullets(raw string, limit int) []string {
 	if limit <= 0 {
@@ -209,10 +209,10 @@ func topDecisionBullets(raw string, limit int) []string {
 	}
 	type entry struct {
 		text string
-		adr  bool
+		rank int // 0 = rejected/avoid, 1 = adr, 2 = other
 	}
 	var entries []entry
-	inADR, skipSec, lastIdx := false, false, -1
+	curRank, skipSec, lastIdx := 2, false, -1
 	for _, ln := range strings.Split(cleanWikiText(raw), "\n") {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, ">") {
@@ -221,7 +221,16 @@ func topDecisionBullets(raw string, limit int) []string {
 		if strings.HasPrefix(t, "#") {
 			hl := strings.ToLower(t)
 			skipSec = strings.Contains(hl, "human context doc")
-			inADR = !skipSec && (strings.Contains(hl, "adr") || strings.Contains(hl, "architecture decision"))
+			switch {
+			case skipSec:
+				curRank = 2
+			case strings.Contains(hl, "avoid") || strings.Contains(hl, "rejected"):
+				curRank = 0
+			case strings.Contains(hl, "adr") || strings.Contains(hl, "architecture decision"):
+				curRank = 1
+			default:
+				curRank = 2
+			}
 			lastIdx = -1
 			continue
 		}
@@ -232,7 +241,10 @@ func topDecisionBullets(raw string, limit int) []string {
 			if strings.HasPrefix(body, "(no decisions") {
 				continue
 			}
-			entries = append(entries, entry{text: body, adr: inADR})
+			if curRank == 0 && !strings.HasPrefix(strings.ToUpper(body), "[AVOID]") {
+				body = "[AVOID] " + body
+			}
+			entries = append(entries, entry{text: body, rank: curRank})
 			lastIdx = len(entries) - 1
 			continue
 		}
@@ -242,13 +254,19 @@ func topDecisionBullets(raw string, limit int) []string {
 		}
 	}
 
+	const maxRejectedInBriefing = 3
 	ordered := make([]string, 0, limit)
-	for _, passADR := range []bool{true, false} {
+	for _, rank := range []int{0, 1, 2} {
+		count := 0
 		for _, e := range entries {
-			if e.adr != passADR {
+			if e.rank != rank {
 				continue
 			}
+			if rank == 0 && count >= maxRejectedInBriefing {
+				break
+			}
 			ordered = append(ordered, e.text)
+			count++
 			if len(ordered) >= limit {
 				return ordered
 			}

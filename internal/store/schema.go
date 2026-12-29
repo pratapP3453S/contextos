@@ -187,7 +187,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 CREATE INDEX IF NOT EXISTS idx_files_branch_path      ON files(branch_id, path);
 CREATE INDEX IF NOT EXISTS idx_files_hash             ON files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_symbols_file           ON symbols(file_id);
+CREATE INDEX IF NOT EXISTS idx_symbols_name_lower     ON symbols(LOWER(name));
 CREATE INDEX IF NOT EXISTS idx_symbols_qname          ON symbols(qualified_name);
+CREATE INDEX IF NOT EXISTS idx_symbols_qname_lower    ON symbols(LOWER(qualified_name));
 CREATE INDEX IF NOT EXISTS idx_edges_branch_src_file  ON edges(branch_id, src_file_id);
 CREATE INDEX IF NOT EXISTS idx_edges_branch_dst_file  ON edges(branch_id, dst_file_id);
 CREATE INDEX IF NOT EXISTS idx_edges_src_sym          ON edges(src_symbol_id);

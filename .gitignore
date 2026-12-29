@@ -11,3 +11,4 @@
 # Local ContextOS index/cache (keep .cos/config.toml and .cos/memory/)
 .cos/index.db*
 .cos/cache/
+.cos/bridge.token

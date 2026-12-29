@@ -22,9 +22,8 @@ const DefaultAutoDebounce = 6 * time.Second
 // DefaultAutoBatchCap limits how many stale modules are summarized per automatic batch.
 const DefaultAutoBatchCap = 3
 
-// SharedSummaryEntry is one compact, git-diffable record in .cos/wiki/summaries.json.
-// Keying by (slug, content_hash) lets teammates reuse summaries for 0 tokens when
-// unchanged modules match after a pull or branch switch.
+// SharedSummaryEntry is one compact, git-diffable record stored per (module, content_hash)
+// at .cos/wiki/summaries/<slug>-<hash12>.json so parallel developers never conflict.
 type SharedSummaryEntry struct {
 	Module      string `json:"module"`
 	Slug        string `json:"slug"`
@@ -36,7 +35,8 @@ type SharedSummaryEntry struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// SharedSummaryCache is the team-shareable cache stored at .cos/wiki/summaries.json.
+// SharedSummaryCache is the aggregated view of per-module shards (plus legacy
+// .cos/wiki/summaries.json when present).
 type SharedSummaryCache struct {
 	Version int                           `json:"version"`
 	Entries map[string]SharedSummaryEntry `json:"entries"`
@@ -46,11 +46,48 @@ func sharedCachePath(repoRoot string) string {
 	return filepath.Join(repoRoot, ".cos", "wiki", "summaries.json")
 }
 
-// LoadSharedSummaryCache reads .cos/wiki/summaries.json (returns an empty cache if absent).
-func LoadSharedSummaryCache(repoRoot string) SharedSummaryCache {
-	var c SharedSummaryCache
-	c.Version = 1
-	c.Entries = map[string]SharedSummaryEntry{}
+func shortContentHash(contentHash string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(contentHash)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			if b.Len() >= 12 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func sharedShardPath(repoRoot, slug, contentHash string) string {
+	slug = strings.TrimSpace(slug)
+	if slug == "" || strings.ContainsAny(slug, `/\`) {
+		return ""
+	}
+	if h := shortContentHash(contentHash); h != "" {
+		return filepath.Join(summariesDir(repoRoot), slug+"-"+h+".json")
+	}
+	return filepath.Join(summariesDir(repoRoot), slug+".json")
+}
+
+func readSharedShard(path string) (SharedSummaryEntry, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return SharedSummaryEntry{}, false
+	}
+	var e SharedSummaryEntry
+	if err := json.Unmarshal(raw, &e); err != nil {
+		// Gracefully ignore corrupted or Git-conflicted shards so sync/enrich can recover.
+		return SharedSummaryEntry{}, false
+	}
+	if strings.TrimSpace(e.Slug) == "" || strings.TrimSpace(e.Summary) == "" {
+		return SharedSummaryEntry{}, false
+	}
+	return e, true
+}
+
+func loadLegacySharedCache(repoRoot string) SharedSummaryCache {
+	c := SharedSummaryCache{Version: 1, Entries: map[string]SharedSummaryEntry{}}
 	raw, err := os.ReadFile(sharedCachePath(repoRoot))
 	if err != nil {
 		return c
@@ -65,43 +102,86 @@ func LoadSharedSummaryCache(repoRoot string) SharedSummaryCache {
 	return c
 }
 
-// SaveSharedSummaryEntry upserts a compact summary record into .cos/wiki/summaries.json
-// with deterministic sorted keys so git diffs across teammates stay minimal.
+// LoadSharedSummaryCache reads legacy .cos/wiki/summaries.json (if present) and
+// overlays all valid .cos/wiki/summaries/*.json shards (newest UpdatedAt wins per slug).
+func LoadSharedSummaryCache(repoRoot string) SharedSummaryCache {
+	c := loadLegacySharedCache(repoRoot)
+	dirEntries, err := os.ReadDir(summariesDir(repoRoot))
+	if err != nil {
+		return c
+	}
+	var shards []SharedSummaryEntry
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") || strings.HasPrefix(de.Name(), "_") {
+			continue
+		}
+		if e, ok := readSharedShard(filepath.Join(summariesDir(repoRoot), de.Name())); ok {
+			shards = append(shards, e)
+		}
+	}
+	sort.SliceStable(shards, func(i, j int) bool {
+		if shards[i].UpdatedAt != shards[j].UpdatedAt {
+			return shards[i].UpdatedAt < shards[j].UpdatedAt
+		}
+		return shards[i].ContentHash < shards[j].ContentHash
+	})
+	for _, e := range shards {
+		c.Entries[e.Slug] = e
+	}
+	return c
+}
+
+// SaveSharedSummaryEntry atomically writes one content-addressed shard file at
+// .cos/wiki/summaries/<slug>-<hash12>.json. Identical (hash, summary) entries
+// are skipped so teammates never incur timestamp-only Git diffs.
 func SaveSharedSummaryEntry(repoRoot string, entry SharedSummaryEntry) error {
 	if strings.TrimSpace(entry.Slug) == "" || strings.TrimSpace(entry.Summary) == "" {
 		return nil
 	}
-	c := LoadSharedSummaryCache(repoRoot)
-	c.Entries[entry.Slug] = entry
-
-	keys := make([]string, 0, len(c.Entries))
-	for k := range c.Entries {
-		keys = append(keys, k)
+	shard := sharedShardPath(repoRoot, entry.Slug, entry.ContentHash)
+	if shard == "" {
+		return nil
 	}
-	sort.Strings(keys)
-	ordered := make(map[string]SharedSummaryEntry, len(keys))
-	for _, k := range keys {
-		ordered[k] = c.Entries[k]
+	if existing, ok := readSharedShard(shard); ok &&
+		existing.ContentHash == entry.ContentHash &&
+		strings.TrimSpace(existing.Summary) == strings.TrimSpace(entry.Summary) {
+		return nil
 	}
-	c.Entries = ordered
-
-	if err := os.MkdirAll(filepath.Dir(sharedCachePath(repoRoot)), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(shard), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
+	b, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
 		return err
 	}
-	_, err = writeIfChanged(sharedCachePath(repoRoot), string(b)+"\n")
+	_, err = writeIfChanged(shard, string(b)+"\n")
 	return err
 }
 
-// LookupSharedSummary returns a cached summary only when the structural content_hash matches.
+// LookupSharedSummary checks the exact content-addressed shard file in O(1)
+// (falling back to legacy summaries.json) and returns it only on an exact content_hash match.
 func LookupSharedSummary(repoRoot, slug, contentHash string) (SharedSummaryEntry, bool) {
 	if slug == "" || contentHash == "" {
 		return SharedSummaryEntry{}, false
 	}
-	c := LoadSharedSummaryCache(repoRoot)
+	if shard := sharedShardPath(repoRoot, slug, contentHash); shard != "" {
+		if e, ok := readSharedShard(shard); ok && e.Slug == slug && e.ContentHash == contentHash {
+			return e, true
+		}
+	}
+	// Fallback: scan any shard whose slug matches in case hash format differed, then legacy cache.
+	if dirEntries, err := os.ReadDir(summariesDir(repoRoot)); err == nil {
+		for _, de := range dirEntries {
+			if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") || !strings.HasPrefix(de.Name(), slug) {
+				continue
+			}
+			if e, ok := readSharedShard(filepath.Join(summariesDir(repoRoot), de.Name())); ok &&
+				e.Slug == slug && e.ContentHash == contentHash {
+				return e, true
+			}
+		}
+	}
+	c := loadLegacySharedCache(repoRoot)
 	e, ok := c.Entries[slug]
 	if !ok || e.ContentHash != contentHash || strings.TrimSpace(e.Summary) == "" {
 		return SharedSummaryEntry{}, false
@@ -109,14 +189,10 @@ func LookupSharedSummary(repoRoot, slug, contentHash string) (SharedSummaryEntry
 	return e, true
 }
 
-// HydrateSharedSummaries materializes hash-matching entries from the team-shared
-// .cos/wiki/summaries.json into local .cos/wiki/summaries/<slug>.md files, .state.json,
-// and SQLite memory_notes/memory_fts at 0 AI tokens.
+// HydrateSharedSummaries materializes exact hash-matching entries from
+// .cos/wiki/summaries/<slug>-<hash12>.json (or legacy summaries.json) into local
+// .cos/wiki/summaries/<slug>.md files, .state.json, and SQLite memory_notes/memory_fts at 0 AI tokens.
 func HydrateSharedSummaries(ctx context.Context, db *store.DB, repoRoot string) int {
-	cache := LoadSharedSummaryCache(repoRoot)
-	if len(cache.Entries) == 0 {
-		return 0
-	}
 	pk, ok := LoadKnowledge(repoRoot)
 	if !ok || len(pk.Modules) == 0 {
 		return 0
@@ -125,8 +201,8 @@ func HydrateSharedSummaries(ctx context.Context, db *store.DB, repoRoot string) 
 	hydrated := 0
 	for _, m := range pk.Modules {
 		h := moduleStructuralHash(m)
-		entry, ok := cache.Entries[m.Slug]
-		if !ok || entry.ContentHash != h || strings.TrimSpace(entry.Summary) == "" {
+		entry, ok := LookupSharedSummary(repoRoot, m.Slug, h)
+		if !ok {
 			continue
 		}
 		sumPath := filepath.Join(summariesDir(repoRoot), m.Slug+".md")

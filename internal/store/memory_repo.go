@@ -100,13 +100,58 @@ const memoryCols = `id, note_kind, title, body, file_path, commit_sha, target_pa
 
 // GetMemoryByCommit returns the note linked to a commit SHA.
 func (d *DB) GetMemoryByCommit(ctx context.Context, sha string) (MemoryNote, error) {
-	row := d.SQL.QueryRowContext(ctx, `SELECT `+memoryCols+` FROM memory_notes WHERE commit_sha = ? ORDER BY updated_at DESC LIMIT 1`, sha)
+	row := d.reader().QueryRowContext(ctx, `SELECT `+memoryCols+` FROM memory_notes WHERE commit_sha = ? ORDER BY updated_at DESC LIMIT 1`, sha)
 	return scanMemoryNote(row)
 }
 
-// ListMemoryForPath returns notes whose target_path matches path.
+// ListMemoryForPath returns active (non-superseded) notes whose target_path matches path.
 func (d *DB) ListMemoryForPath(ctx context.Context, path string) ([]MemoryNote, error) {
-	rows, err := d.SQL.QueryContext(ctx, `SELECT `+memoryCols+` FROM memory_notes WHERE target_path = ? ORDER BY updated_at DESC`, path)
+	rows, err := d.reader().QueryContext(ctx, `SELECT `+memoryCols+` FROM memory_notes WHERE target_path = ? AND status <> 'superseded' ORDER BY updated_at DESC`, path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryNote
+	for rows.Next() {
+		n, err := scanMemoryNote(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// ListMemoryForModules returns all notes whose target_path (or its basename)
+// matches any of the given lowercase module names, without a row cap.
+func (d *DB) ListMemoryForModules(ctx context.Context, modules []string) ([]MemoryNote, error) {
+	if len(modules) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(modules))
+	var args []any
+	var placeholders []string
+	for _, m := range modules {
+		m = strings.ToLower(strings.TrimSpace(m))
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		args = append(args, m)
+		placeholders = append(placeholders, "?")
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	in := strings.Join(placeholders, ",")
+	q := `SELECT ` + memoryCols + ` FROM memory_notes
+		WHERE status <> 'superseded' AND target_path IS NOT NULL AND target_path <> '' AND (
+			LOWER(target_path) IN (` + in + `)
+			OR LOWER(CASE WHEN instr(target_path, '/') > 0 THEN substr(target_path, length(rtrim(target_path, replace(target_path, '/', ''))) + 1) ELSE target_path END) IN (` + in + `)
+		)
+		ORDER BY updated_at DESC`
+	queryArgs := append(append([]any{}, args...), args...)
+	rows, err := d.reader().QueryContext(ctx, q, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +172,7 @@ func (d *DB) ListMemoryNotes(ctx context.Context, limit int) ([]MemoryNote, erro
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := d.SQL.QueryContext(ctx, `SELECT `+memoryCols+` FROM memory_notes ORDER BY updated_at DESC LIMIT ?`, limit)
+	rows, err := d.reader().QueryContext(ctx, `SELECT `+memoryCols+` FROM memory_notes ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -152,10 +197,10 @@ func (d *DB) SearchMemoryFTS(ctx context.Context, query string, limit int) ([]Me
 	if limit <= 0 {
 		limit = 5
 	}
-	rows, err := d.SQL.QueryContext(ctx,
+	rows, err := d.reader().QueryContext(ctx,
 		`SELECT n.id, n.note_kind, n.title, n.body, n.file_path, n.commit_sha, n.target_path, n.target_sym, n.source, n.status, n.created_at, n.updated_at
 		 FROM memory_fts JOIN memory_notes n ON n.id = CAST(memory_fts.memory_id AS TEXT)
-		 WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts) LIMIT ?`, match, limit)
+		 WHERE memory_fts MATCH ? AND n.status <> 'superseded' ORDER BY bm25(memory_fts) LIMIT ?`, match, limit)
 	if err != nil {
 		// Memory FTS may be empty before Phase 5; do not break callers.
 		if strings.Contains(err.Error(), "no such") {
@@ -186,14 +231,38 @@ func (d *DB) DeleteMemoryNote(ctx context.Context, id string) error {
 	})
 }
 
-// CountMemoryNotes counts notes by kind prefix (used by cos status).
+// ListMemoryNotesByKind returns all notes of a single note_kind without truncation.
+func (d *DB) ListMemoryNotesByKind(ctx context.Context, kind string) ([]MemoryNote, error) {
+	rows, err := d.reader().QueryContext(ctx, `SELECT `+memoryCols+` FROM memory_notes WHERE note_kind = ? ORDER BY file_path`, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryNote
+	for rows.Next() {
+		n, err := scanMemoryNote(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// CountMemoryNotes counts notes by kind (for wiki_doc, counts distinct base docs
+// rather than individual section chunks keyed as path#section).
 func (d *DB) CountMemoryNotes(ctx context.Context, kind string) (int, error) {
 	var n int
 	var err error
-	if kind == "" {
-		err = d.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_notes`).Scan(&n)
-	} else {
-		err = d.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_notes WHERE note_kind = ?`, kind).Scan(&n)
+	switch kind {
+	case "":
+		err = d.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_notes`).Scan(&n)
+	case "wiki_doc":
+		err = d.reader().QueryRowContext(ctx,
+			`SELECT COUNT(DISTINCT CASE WHEN instr(file_path, '#') > 0 THEN substr(file_path, 1, instr(file_path, '#') - 1) ELSE file_path END)
+			 FROM memory_notes WHERE note_kind = ?`, kind).Scan(&n)
+	default:
+		err = d.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_notes WHERE note_kind = ?`, kind).Scan(&n)
 	}
 	return n, err
 }
@@ -201,14 +270,14 @@ func (d *DB) CountMemoryNotes(ctx context.Context, kind string) (int, error) {
 // CountFiles returns the number of indexed files for a branch.
 func (d *DB) CountFiles(ctx context.Context, branchID string) (int, error) {
 	var n int
-	err := d.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE branch_id = ?`, branchID).Scan(&n)
+	err := d.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE branch_id = ?`, branchID).Scan(&n)
 	return n, err
 }
 
 // CountSymbols returns the number of indexed symbols for a branch.
 func (d *DB) CountSymbols(ctx context.Context, branchID string) (int, error) {
 	var n int
-	err := d.SQL.QueryRowContext(ctx,
+	err := d.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.branch_id = ?`, branchID).Scan(&n)
 	return n, err
 }
@@ -216,6 +285,6 @@ func (d *DB) CountSymbols(ctx context.Context, branchID string) (int, error) {
 // CountEdges returns the number of edges for a branch.
 func (d *DB) CountEdges(ctx context.Context, branchID string) (int, error) {
 	var n int
-	err := d.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges WHERE branch_id = ?`, branchID).Scan(&n)
+	err := d.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM edges WHERE branch_id = ?`, branchID).Scan(&n)
 	return n, err
 }

@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pratapP3453S/contextos/internal/store"
 )
@@ -27,16 +29,248 @@ type Stats struct {
 	Modules      int
 }
 
+const (
+	singleDocLimitBytes = 16 * 1024  // docs <= 16 KB stay as one memory_notes row
+	contextChunkBytes   = 12 * 1024  // target max size per heading chunk for large docs
+	maxContextDocBytes  = 256 * 1024 // hard read cap per doc to keep .cos lean like .git
+)
+
+// baseWikiFilePath strips an optional "#section" chunk suffix from a wiki_doc file_path.
+func baseWikiFilePath(fp string) string {
+	if i := strings.IndexByte(fp, '#'); i >= 0 {
+		return fp[:i]
+	}
+	return fp
+}
+
+func sectionSlug(s string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func docLinkLabel(n store.MemoryNote, base string) string {
+	if strings.Contains(n.FilePath, "#") {
+		return filepath.Base(base)
+	}
+	return n.Title
+}
+
+type docChunk struct {
+	filePath string
+	title    string
+	body     string
+}
+
+func readFileBounded(path string, maxBytes int64) (string, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	truncated := int64(len(data)) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
+		// Trim any trailing incomplete UTF-8 sequence before cutting on a line break.
+		for len(data) > 0 && !utf8.Valid(data) {
+			data = data[:len(data)-1]
+		}
+		if i := strings.LastIndex(string(data), "\n"); i > len(data)/2 {
+			data = data[:i]
+		}
+	}
+	return strings.ReplaceAll(string(data), "\r\n", "\n"), truncated, nil
+}
+
+// chunkContextDoc keeps docs <= 16 KB as a single row, and splits larger docs
+// on # / ## headings (outside code fences) into bounded chunks keyed as rel#slug.
+func chunkContextDoc(rel, fallbackName, body string, capped bool) []docChunk {
+	docTitle := firstHeadingOrName(body, fallbackName)
+	const capNote = "\n\n... [capped at 256 KB; open source file directly]"
+	if len(body) <= singleDocLimitBytes {
+		if capped {
+			body += capNote
+		}
+		return []docChunk{{filePath: rel, title: docTitle, body: body}}
+	}
+
+	type section struct {
+		heading string
+		text    string
+	}
+	var sections []section
+	var curHeading string
+	var curLines []string
+	fence := ""
+	flush := func() {
+		t := strings.TrimSpace(strings.Join(curLines, "\n"))
+		if t != "" {
+			sections = append(sections, section{heading: curHeading, text: t})
+		}
+		curLines = nil
+	}
+	for _, line := range strings.Split(body, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "```") || strings.HasPrefix(trim, "~~~") {
+			marker := trim[:3]
+			if fence == "" {
+				fence = marker
+			} else if fence == marker {
+				fence = ""
+			}
+		} else if fence == "" && (strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ")) {
+			flush()
+			curHeading = strings.TrimSpace(strings.TrimLeft(line, "#"))
+		}
+		curLines = append(curLines, line)
+	}
+	flush()
+
+	var chunks []docChunk
+	usedSlugs := map[string]int{}
+	addChunk := func(heading, text string) {
+		baseSlug := sectionSlug(heading)
+		if baseSlug == "" {
+			baseSlug = fmt.Sprintf("part-%d", len(chunks)+1)
+		}
+		slug := baseSlug
+		if n := usedSlugs[baseSlug]; n > 0 {
+			slug = fmt.Sprintf("%s-%d", baseSlug, n+1)
+		}
+		usedSlugs[baseSlug]++
+		title := docTitle
+		if heading != "" && !strings.EqualFold(heading, docTitle) {
+			title = docTitle + " — " + heading
+		}
+		chunks = append(chunks, docChunk{
+			filePath: rel + "#" + slug,
+			title:    title,
+			body:     text,
+		})
+	}
+	splitOversized := func(heading, text string) {
+		var buf strings.Builder
+		part := 0
+		emit := func() {
+			s := strings.TrimSpace(buf.String())
+			buf.Reset()
+			if s == "" {
+				return
+			}
+			part++
+			h := heading
+			if part > 1 {
+				if h != "" {
+					h = fmt.Sprintf("%s (part %d)", h, part)
+				} else {
+					h = fmt.Sprintf("part %d", part)
+				}
+			}
+			addChunk(h, s)
+		}
+		for _, line := range strings.Split(text, "\n") {
+			for len(line) > contextChunkBytes {
+				if buf.Len() > 0 {
+					emit()
+				}
+				cut := contextChunkBytes
+				for cut > 0 && !utf8.RuneStart(line[cut]) {
+					cut--
+				}
+				if cut == 0 {
+					cut = len(line)
+				}
+				buf.WriteString(line[:cut])
+				emit()
+				line = line[cut:]
+			}
+			if buf.Len() > 0 && buf.Len()+1+len(line) > contextChunkBytes {
+				emit()
+			}
+			if buf.Len() > 0 {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(line)
+		}
+		emit()
+	}
+
+	var accHeading, accText string
+	flushAcc := func() {
+		if accText == "" {
+			return
+		}
+		if len(accText) > contextChunkBytes {
+			splitOversized(accHeading, accText)
+		} else {
+			addChunk(accHeading, accText)
+		}
+		accHeading, accText = "", ""
+	}
+	for _, sec := range sections {
+		if accText == "" {
+			accHeading, accText = sec.heading, sec.text
+			continue
+		}
+		if len(accText)+2+len(sec.text) <= contextChunkBytes {
+			accText += "\n\n" + sec.text
+			continue
+		}
+		flushAcc()
+		accHeading, accText = sec.heading, sec.text
+	}
+	flushAcc()
+	if capped && len(chunks) > 0 {
+		chunks[len(chunks)-1].body += capNote
+	}
+	return chunks
+}
+
 // ImportContextDocs scans human-written Markdown inside context/ (if present)
 // and indexes each doc into memory_notes + memory_fts (note_kind = "wiki_doc").
-// Human files are NEVER modified or deleted.
+// Large docs (>16 KB) are split into bounded heading chunks so content past 16 KB
+// stays searchable without bloating memory or prompts. Unchanged docs are skipped
+// and deleted docs/chunks are cleaned up. Human files are NEVER modified or deleted.
 func ImportContextDocs(ctx context.Context, db *store.DB, repoRoot string) (int, error) {
+	existingNotes, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil {
+		return 0, err
+	}
+	existingByBase := map[string]map[string]store.MemoryNote{}
+	for _, n := range existingNotes {
+		base := baseWikiFilePath(n.FilePath)
+		if existingByBase[base] == nil {
+			existingByBase[base] = map[string]store.MemoryNote{}
+		}
+		existingByBase[base][n.FilePath] = n
+	}
+
 	ctxDir := filepath.Join(repoRoot, "context")
 	fi, err := os.Stat(ctxDir)
 	if err != nil || !fi.IsDir() {
+		if os.IsNotExist(err) {
+			for _, n := range existingNotes {
+				_ = db.DeleteMemoryNote(ctx, n.ID)
+			}
+		}
 		return 0, nil
 	}
-	count := 0
+
+	seenDocs := map[string]bool{}
+	docCount := 0
 	err = filepath.WalkDir(ctxDir, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil || d.IsDir() {
 			return nil
@@ -44,41 +278,72 @@ func ImportContextDocs(ctx context.Context, db *store.DB, repoRoot string) (int,
 		if strings.ToLower(filepath.Ext(d.Name())) != ".md" {
 			return nil
 		}
-		raw, rerr := os.ReadFile(path)
+		rel, _ := filepath.Rel(repoRoot, path)
+		rel = filepath.ToSlash(rel)
+		seenDocs[rel] = true
+
+		raw, capped, rerr := readFileBounded(path, maxContextDocBytes)
 		if rerr != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(repoRoot, path)
-		rel = filepath.ToSlash(rel)
-		body := strings.TrimSpace(string(raw))
+		body := strings.TrimSpace(raw)
 		if body == "" {
+			for _, old := range existingByBase[rel] {
+				if derr := db.DeleteMemoryNote(ctx, old.ID); derr != nil {
+					return derr
+				}
+			}
 			return nil
 		}
-		title := firstHeadingOrName(body, d.Name())
-		// Cap indexed body at 16 KB so memory_fts stays fast and clean.
-		if len(body) > 16*1024 {
-			body = body[:16*1024] + "\n... [trimmed]"
-		}
 		target := inferWikiTarget(rel)
+		chunks := chunkContextDoc(rel, d.Name(), body, capped)
+		oldChunks := existingByBase[rel]
+		keep := make(map[string]bool, len(chunks))
 		now := time.Now().UnixMilli()
-		_, uerr := db.UpsertMemoryNote(ctx, store.MemoryNote{
-			NoteKind:   "wiki_doc",
-			Title:      title,
-			Body:       body,
-			FilePath:   rel,
-			TargetPath: target,
-			Source:     "human",
-			Status:     "active",
-			CreatedAt:  now,
-			UpdatedAt:  now,
-		})
-		if uerr != nil {
-			return uerr
+		for _, ch := range chunks {
+			keep[ch.filePath] = true
+			if old, ok := oldChunks[ch.filePath]; ok &&
+				old.Title == ch.title && old.Body == ch.body && old.TargetPath == target {
+				continue
+			}
+			if _, uerr := db.UpsertMemoryNote(ctx, store.MemoryNote{
+				NoteKind:   "wiki_doc",
+				Title:      ch.title,
+				Body:       ch.body,
+				FilePath:   ch.filePath,
+				TargetPath: target,
+				Source:     "human",
+				Status:     "active",
+				CreatedAt:  now,
+				UpdatedAt:  now,
+			}); uerr != nil {
+				return uerr
+			}
 		}
-		count++
+		for fp, old := range oldChunks {
+			if !keep[fp] {
+				if derr := db.DeleteMemoryNote(ctx, old.ID); derr != nil {
+					return derr
+				}
+			}
+		}
+		docCount++
 		return nil
 	})
-	return count, err
+	if err != nil {
+		return docCount, err
+	}
+	for base, oldChunks := range existingByBase {
+		if seenDocs[base] {
+			continue
+		}
+		for _, old := range oldChunks {
+			if derr := db.DeleteMemoryNote(ctx, old.ID); derr != nil {
+				return docCount, derr
+			}
+		}
+	}
+	return docCount, nil
 }
 
 type sitemapSnapshot struct {
@@ -220,10 +485,16 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 
 		// Related intent notes / ADRs / human context docs.
 		var relNotes []string
+		seenDocLinks := map[string]bool{}
 		ml := strings.ToLower(m)
 		for _, n := range notes {
 			if n.NoteKind == "wiki_doc" && strings.Contains(strings.ToLower(n.TargetPath), ml) {
-				relNotes = append(relNotes, fmt.Sprintf("- [%s](../../%s) (human doc)", n.Title, n.FilePath))
+				base := baseWikiFilePath(n.FilePath)
+				if seenDocLinks[base] {
+					continue
+				}
+				seenDocLinks[base] = true
+				relNotes = append(relNotes, fmt.Sprintf("- [%s](../../%s) (human doc)", docLinkLabel(n, base), base))
 			} else if n.TargetPath != "" && strings.HasPrefix(strings.ToLower(n.TargetPath), ml) {
 				relNotes = append(relNotes, fmt.Sprintf("- **%s** (%s)", n.Title, n.NoteKind))
 			}
@@ -308,16 +579,25 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 		var dc strings.Builder
 		dc.WriteString("<!-- cos:generated -->\n# Decisions & Commit Intent\n\n")
 		dc.WriteString("> Rolled up automatically from `.cos/memory/` and indexed human `context/` docs.\n\n")
+		rejected := make([]string, 0)
 		adrs := make([]string, 0)
 		intents := make([]string, 0)
 		docs := make([]string, 0)
+		seenDocs := map[string]bool{}
 		for _, n := range notes {
+			if n.Status == "superseded" {
+				continue
+			}
 			target := ""
 			if n.TargetPath != "" {
 				target = fmt.Sprintf(" (`%s`)", n.TargetPath)
 			}
 			line := fmt.Sprintf("- **%s**%s — %s", n.Title, target, oneLineWikiText(n.Body, 160))
 			switch n.NoteKind {
+			case "rejected":
+				if len(rejected) < 10 {
+					rejected = append(rejected, line)
+				}
 			case "adr":
 				adrs = append(adrs, line)
 			case "commit_intent":
@@ -325,14 +605,19 @@ func SyncWiki(ctx context.Context, db *store.DB, repoRoot, branchID string) (Sta
 					intents = append(intents, line)
 				}
 			case "wiki_doc":
-				if len(docs) < 20 {
-					docs = append(docs, fmt.Sprintf("- [%s](../../%s)", n.Title, n.FilePath))
+				base := baseWikiFilePath(n.FilePath)
+				if !seenDocs[base] && len(docs) < 20 {
+					seenDocs[base] = true
+					docs = append(docs, fmt.Sprintf("- [%s](../../%s)", docLinkLabel(n, base), base))
 				}
 			}
 		}
-		if len(adrs) == 0 && len(intents) == 0 && len(docs) == 0 {
+		if len(rejected) == 0 && len(adrs) == 0 && len(intents) == 0 && len(docs) == 0 {
 			dc.WriteString("(no decisions or commit intents recorded yet — use `cos_save_decision` or commit with `/commit`)\n")
 		} else {
+			if len(rejected) > 0 {
+				dc.WriteString("## Avoid / Rejected Approaches\n" + strings.Join(rejected, "\n") + "\n\n")
+			}
 			if len(adrs) > 0 {
 				dc.WriteString("## Architecture Decisions (ADRs)\n" + strings.Join(adrs, "\n") + "\n\n")
 			}

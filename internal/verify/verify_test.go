@@ -234,3 +234,77 @@ func TestApplyToDiskAtomicAndColored(t *testing.T) {
 		t.Fatal("useColor=false should return plain diff")
 	}
 }
+
+func TestParseTypecheckOutput(t *testing.T) {
+	// Colon format (Go vet/build, Windows & Unix overlay paths) ignores package header lines.
+	rawGo := "# example.com/demo/pkg\r\n" +
+		"C:\\tmp\\cos-typecheck-1\\pkg\\b.go:12:5: undefined: Missing\r\n" +
+		"./pkg/c.go:7: unreachable code\r\n"
+	got := parseTypecheckOutput(rawGo, `c:\tmp\cos-typecheck-1`, "pkg/a.go")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 issues, got %+v", got)
+	}
+	if got[0].File != "pkg/b.go" || got[0].Line != 12 || !strings.Contains(got[0].Message, "undefined: Missing") {
+		t.Fatalf("unexpected issue[0]: %+v", got[0])
+	}
+	if got[1].File != "pkg/c.go" || got[1].Line != 7 || got[1].Message != "unreachable code" {
+		t.Fatalf("unexpected issue[1]: %+v", got[1])
+	}
+
+	// Paren format (TypeScript tsc, dotnet build) with Unix overlay prefix.
+	rawTS := "/tmp/cos-ov/web/app.ts(14,5): error TS2322: Type 'string' is not assignable.\n"
+	gotTS := parseTypecheckOutput(rawTS, "/tmp/cos-ov", "web/index.ts")
+	if len(gotTS) != 1 || gotTS[0].File != "web/app.ts" || gotTS[0].Line != 14 {
+		t.Fatalf("unexpected TS issue: %+v", gotTS)
+	}
+
+	// Unknown output format falls back cleanly to fallbackFile:0 without dropping the error.
+	gotFB := parseTypecheckOutput("tool crashed: exit status 2", "/tmp/cos-ov", "pkg/a.go")
+	if len(gotFB) != 1 || gotFB[0].File != "pkg/a.go" || gotFB[0].Line != 0 || !strings.Contains(gotFB[0].Message, "exit status 2") {
+		t.Fatalf("unexpected fallback issue: %+v", gotFB)
+	}
+
+	// Caps parsed issues to maxTypecheckIssues.
+	var many strings.Builder
+	for i := 1; i <= maxTypecheckIssues+10; i++ {
+		many.WriteString("pkg/a.go:1: err\n")
+	}
+	if gotCap := parseTypecheckOutput(many.String(), "", "pkg/a.go"); len(gotCap) != maxTypecheckIssues {
+		t.Fatalf("expected cap %d, got %d", maxTypecheckIssues, len(gotCap))
+	}
+}
+
+func TestBuildTypecheckOverlaySkipsJunkAndIsolatesEdits(t *testing.T) {
+	repo := t.TempDir()
+	overlay := t.TempDir()
+	for _, p := range []string{"pkg/a.go", "pkg/b.go", "dist/out.js", ".next/cache.js", "build/app.bin"} {
+		full := filepath.Join(repo, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("orig-"+p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	patched := map[string][]byte{"pkg/a.go": []byte("patched-a")}
+	if err := buildTypecheckOverlay(repo, overlay, "go", patched); err != nil {
+		t.Fatal(err)
+	}
+	// Junk dirs must not be populated in the overlay.
+	for _, skipped := range []string{"dist/out.js", ".next/cache.js", "build/app.bin"} {
+		if _, err := os.Stat(filepath.Join(overlay, filepath.FromSlash(skipped))); err == nil {
+			t.Fatalf("expected %s to be skipped from overlay", skipped)
+		}
+	}
+	// Unchanged file exists in overlay.
+	if b, err := os.ReadFile(filepath.Join(overlay, "pkg", "b.go")); err != nil || string(b) != "orig-pkg/b.go" {
+		t.Fatalf("unchanged overlay b.go = %q (err=%v)", string(b), err)
+	}
+	// Patched file is updated in overlay WITHOUT mutating repo file (even if hardlinked).
+	if b, err := os.ReadFile(filepath.Join(overlay, "pkg", "a.go")); err != nil || string(b) != "patched-a" {
+		t.Fatalf("overlay a.go = %q (err=%v)", string(b), err)
+	}
+	if orig, err := os.ReadFile(filepath.Join(repo, "pkg", "a.go")); err != nil || string(orig) != "orig-pkg/a.go" {
+		t.Fatalf("repo a.go was mutated: %q (err=%v)", string(orig), err)
+	}
+}

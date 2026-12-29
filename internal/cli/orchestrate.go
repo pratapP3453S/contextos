@@ -119,6 +119,9 @@ func runOrchestrateWith(ctx context.Context, repo, query, role, mode string, par
 		if err != nil {
 			return err
 		}
+		for _, w := range lr.Warnings {
+			fmt.Fprintf(out, "note: %s\n", w)
+		}
 		fmt.Fprintln(out, ui.RenderLanesView(
 			ui.LanePane{Title: lProf.Name, Content: lr.Left},
 			ui.LanePane{Title: rProf.Name, Content: lr.Right},
@@ -140,6 +143,9 @@ func runOrchestrateWith(ctx context.Context, repo, query, role, mode string, par
 	})
 	if err != nil {
 		return err
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(out, "note: %s\n", w)
 	}
 	if res.ReasoningSummary != "" {
 		fmt.Fprintf(out, "steps: %s\n", res.ReasoningSummary)

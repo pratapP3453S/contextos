@@ -49,6 +49,21 @@ func TestMCPCosContextMapByDefaultAndIncludeCodeOptIn(t *testing.T) {
 	if fullUsed > fullBudget {
 		t.Fatalf("include_code used %d > budget %d", fullUsed, fullBudget)
 	}
+
+	// Zero-match query reports match_status cleanly and avoids injecting unrelated files.
+	missRes := callTool(t, session, "cos_context", map[string]any{"query": "zzzNoSuchSymbol98765", "budget": 2000})
+	if missRes.IsError {
+		t.Fatalf("cos_context miss error: %s", resultText(missRes))
+	}
+	missText := resultText(missRes)
+	for _, want := range []string{"matched_anchors: 0", "match_status: no_code_match", "no unrelated files were added", "MCP handoff focus sentinel"} {
+		if !strings.Contains(missText, want) {
+			t.Errorf("cos_context miss output missing %q:\n%s", want, missText)
+		}
+	}
+	if strings.Contains(missText, "(anchor)") {
+		t.Errorf("cos_context miss unexpectedly added anchor files:\n%s", missText)
+	}
 }
 
 func parseUsedAndBudget(t *testing.T, text string) (int, int) {

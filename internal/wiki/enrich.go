@@ -840,26 +840,48 @@ func PruneWiki(repoRoot string) ([]string, error) {
 		return nil, nil
 	}
 	validSlugs := map[string]bool{}
+	validShardHashes := map[string]string{}
 	for _, m := range pk.Modules {
+		validShardHashes[m.Slug] = moduleStructuralHash(m)
 		if isMetaModuleName(m.Name) {
 			continue
 		}
 		validSlugs[m.Slug] = true
 	}
-	if len(validSlugs) == 0 {
+	if len(validSlugs) == 0 && len(validShardHashes) == 0 {
 		return nil, nil
 	}
 	var removed []string
 	sumDir := summariesDir(repoRoot)
 	if entries, err := os.ReadDir(sumDir); err == nil {
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || strings.HasPrefix(e.Name(), "_") {
+			if e.IsDir() || strings.HasPrefix(e.Name(), "_") {
 				continue
 			}
-			slug := strings.TrimSuffix(e.Name(), ".md")
-			if !validSlugs[slug] {
-				if err := os.Remove(filepath.Join(sumDir, e.Name())); err == nil {
-					removed = append(removed, e.Name())
+			full := filepath.Join(sumDir, e.Name())
+			if strings.HasSuffix(e.Name(), ".md") {
+				slug := strings.TrimSuffix(e.Name(), ".md")
+				if !validSlugs[slug] {
+					if err := os.Remove(full); err == nil {
+						removed = append(removed, e.Name())
+					}
+				}
+				continue
+			}
+			if strings.HasSuffix(e.Name(), ".json") {
+				sh, ok := readSharedShard(full)
+				if !ok {
+					// Corrupted or conflicted cache shard — remove so sync/enrich can regenerate cleanly.
+					if err := os.Remove(full); err == nil {
+						removed = append(removed, e.Name())
+					}
+					continue
+				}
+				curHash, exists := validShardHashes[sh.Slug]
+				if !exists || (curHash != "" && sh.ContentHash != "" && sh.ContentHash != curHash) {
+					if err := os.Remove(full); err == nil {
+						removed = append(removed, e.Name())
+					}
 				}
 			}
 		}

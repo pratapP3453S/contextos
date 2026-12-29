@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pratapP3453S/contextos/internal/store"
 )
@@ -136,5 +137,155 @@ func TestImportContextDocsAndSyncWikiIncremental(t *testing.T) {
 	}
 	if st2.Generated != 0 || st2.Skipped < 4 {
 		t.Fatalf("expected 0 regenerated pages on 2nd run, got %+v", st2)
+	}
+}
+
+func TestImportContextDocsChunkingCapAndCleanup(t *testing.T) {
+	repo := t.TempDir()
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(repo, ".cos", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	branchID, err := db.UpsertBranch(ctx, "main", "abc", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	docDir := filepath.Join(repo, "context", "modules")
+	if err := os.MkdirAll(docDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docPath := filepath.Join(docDir, "billing.md")
+
+	// Build a >20 KB doc with a fake heading inside a code fence and a real section past 16 KB.
+	big := "# Billing Guide\n\n## Overview\n" +
+		strings.Repeat("Early billing overview line for testing chunk boundaries.\n", 260) +
+		"\n```md\n## NotAHeading\ncode fence content\n```\n\n" +
+		"## Late Settlement Rules\nLATE_SECTION_SENTINEL_XYZ explains idempotent payouts.\n" +
+		strings.Repeat("Late section detail line — multi-byte check ✓\n", 40)
+	if len(big) <= singleDocLimitBytes {
+		t.Fatalf("expected test doc > %d bytes, got %d", singleDocLimitBytes, len(big))
+	}
+	if err := os.WriteFile(docPath, []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial sync chunks the doc; count stays 1 distinct doc; late sentinel is searchable.
+	st, err := SyncWiki(ctx, db, repo, branchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ImportedDocs != 1 {
+		t.Fatalf("ImportedDocs = %d, want 1", st.ImportedDocs)
+	}
+	docCount, err := db.CountMemoryNotes(ctx, "wiki_doc")
+	if err != nil || docCount != 1 {
+		t.Fatalf("CountMemoryNotes(wiki_doc) = %d (err=%v), want 1", docCount, err)
+	}
+	rows, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("expected >=2 chunks for large doc, got %d (err=%v)", len(rows), err)
+	}
+	for _, r := range rows {
+		if strings.Contains(r.FilePath, "notaheading") {
+			t.Fatalf("heading inside code fence created bogus chunk: %s", r.FilePath)
+		}
+		if !utf8.ValidString(r.Body) {
+			t.Fatalf("chunk %s has invalid UTF-8", r.FilePath)
+		}
+	}
+	hits, err := db.SearchMemoryFTS(ctx, "LATE_SECTION_SENTINEL_XYZ", 5)
+	if err != nil || len(hits) != 1 || !strings.Contains(hits[0].FilePath, "#late-settlement-rules") {
+		t.Fatalf("expected late section chunk hit, got %+v err=%v", hits, err)
+	}
+	if strings.Contains(hits[0].Body, "Early billing overview line") {
+		t.Fatalf("late section hit unexpectedly bundled early section text")
+	}
+
+	// decisions.md links the chunked doc once using the base file path (no #slug suffix).
+	decBytes, err := os.ReadFile(filepath.Join(repo, ".cos", "wiki", "decisions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := string(decBytes)
+	if strings.Count(dec, "context/modules/billing.md") != 1 || strings.Contains(dec, "billing.md#") {
+		t.Fatalf("decisions.md should link chunked doc once without #slug:\n%s", dec)
+	}
+
+	// 2. Unchanged re-import skips writes (updated_at unchanged).
+	prevUpdated := map[string]int64{}
+	for _, r := range rows {
+		prevUpdated[r.ID] = r.UpdatedAt
+	}
+	if n, err := ImportContextDocs(ctx, db, repo); err != nil || n != 1 {
+		t.Fatalf("2nd ImportContextDocs: n=%d err=%v", n, err)
+	}
+	rows2, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil || len(rows2) != len(rows) {
+		t.Fatalf("2nd import changed chunk count: %d vs %d", len(rows2), len(rows))
+	}
+	for _, r := range rows2 {
+		if r.UpdatedAt != prevUpdated[r.ID] {
+			t.Fatalf("unchanged chunk %s was rewritten (%d -> %d)", r.FilePath, prevUpdated[r.ID], r.UpdatedAt)
+		}
+	}
+
+	// 3. Oversized >256 KB doc stays capped and UTF-8 safe.
+	huge := "# Huge Doc\n\n## Section\n" + strings.Repeat("éééé line text for utf8 cap test\n", 9000)
+	if len(huge) <= maxContextDocBytes {
+		t.Fatalf("expected huge doc > %d bytes, got %d", maxContextDocBytes, len(huge))
+	}
+	if err := os.WriteFile(docPath, []byte(huge), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportContextDocs(ctx, db, repo); err != nil {
+		t.Fatal(err)
+	}
+	hugeRows, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil || len(hugeRows) == 0 {
+		t.Fatalf("huge doc rows: %d err=%v", len(hugeRows), err)
+	}
+	totalBytes := 0
+	foundCapNote := false
+	for _, r := range hugeRows {
+		if !utf8.ValidString(r.Body) {
+			t.Fatalf("huge doc chunk %s has invalid UTF-8", r.FilePath)
+		}
+		if strings.Contains(r.Body, "capped at 256 KB") {
+			foundCapNote = true
+		}
+		totalBytes += len(r.Body)
+	}
+	if totalBytes > maxContextDocBytes+1024 || !foundCapNote {
+		t.Fatalf("huge doc was not properly capped: totalBytes=%d chunks=%d foundCapNote=%v", totalBytes, len(hugeRows), foundCapNote)
+	}
+
+	// 4. Shrinking back to <=16 KB removes old chunks and restores single row.
+	if err := os.WriteFile(docPath, []byte("# Billing\n\nShort again.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportContextDocs(ctx, db, repo); err != nil {
+		t.Fatal(err)
+	}
+	shrunk, err := db.ListMemoryNotesByKind(ctx, "wiki_doc")
+	if err != nil || len(shrunk) != 1 || shrunk[0].FilePath != "context/modules/billing.md" {
+		t.Fatalf("expected single unchunked row after shrink, got %+v err=%v", shrunk, err)
+	}
+
+	// 5. Deleting the file removes both memory_notes and memory_fts rows.
+	if err := os.Remove(docPath); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ImportContextDocs(ctx, db, repo); err != nil || n != 0 {
+		t.Fatalf("ImportContextDocs after delete: n=%d err=%v", n, err)
+	}
+	if left, err := db.ListMemoryNotesByKind(ctx, "wiki_doc"); err != nil || len(left) != 0 {
+		t.Fatalf("expected 0 wiki_doc rows after delete, got %+v err=%v", left, err)
+	}
+	var ftsLeft int
+	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM memory_fts`).Scan(&ftsLeft); err != nil || ftsLeft != 0 {
+		t.Fatalf("expected 0 memory_fts rows after delete, got %d err=%v", ftsLeft, err)
 	}
 }
