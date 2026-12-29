@@ -1,0 +1,124 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pratapP3453S/contextos/internal/memory"
+	"github.com/pratapP3453S/contextos/internal/wiki"
+)
+
+// registerPrompts exposes smart, zero-waste MCP prompt commands for host AIs.
+// Every prompt checks local state first so clean repos spend 0 AI tokens.
+func registerPrompts(srv *mcp.Server, e *engine) {
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos_bootstrap",
+		Title:       "ContextOS bootstrap wiki",
+		Description: "One-time paced LLM Wiki bootstrap. Reports 'already up to date' with 0 AI tokens if architecture.md and core summaries already exist.",
+	}, e.promptBootstrap)
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos_sync_wiki",
+		Title:       "ContextOS sync stale wiki",
+		Description: "Checks structural hashes locally and updates at most 2 stale module summaries (never rewrites unchanged pages).",
+	}, e.promptSyncWiki)
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos_handoff",
+		Title:       "ContextOS save handoff",
+		Description: "Saves a concise zero-token session handoff via cos_handoff (and any new architectural decision) so the next session starts briefed.",
+	}, e.promptHandoff)
+}
+
+func (e *engine) promptBootstrap(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS bootstrap", err.Error()), nil
+	}
+	defer unlock()
+
+	needsBoot := wiki.NeedsBootstrap(e.repoRoot)
+	stale := wiki.StaleModules(e.repoRoot, 3)
+	if !needsBoot && len(stale) == 0 {
+		return singlePromptResult("ContextOS bootstrap",
+			"Already up to date: this repository's LLM Wiki is already bootstrapped and current. Do not call any write tools (0 AI tokens needed)."), nil
+	}
+	var sb strings.Builder
+	sb.WriteString("Run a paced, token-frugal ContextOS LLM Wiki update:\n")
+	if needsBoot {
+		sb.WriteString("1. Read `README.md`, `file-map.md`, and `dependencies.md` via `cos_wiki`.\n")
+		sb.WriteString("2. Save `architecture.md` and `conventions.md` via `cos_save_wiki_page` (concise, factual, no filler).\n")
+	} else {
+		sb.WriteString("1. Core wiki (`architecture.md`) is already bootstrapped — do NOT rewrite it.\n")
+	}
+	if len(stale) > 0 {
+		names := moduleNames(stale)
+		fmt.Fprintf(&sb, "3. Save concise (<120 words) summaries ONLY for these %d changed/missing modules via `cos_save_wiki_summary`: %s.\n", len(stale), strings.Join(names, ", "))
+	}
+	sb.WriteString("Skip all unchanged pages and modules.")
+	return singlePromptResult("ContextOS bootstrap", sb.String()), nil
+}
+
+func (e *engine) promptSyncWiki(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS sync wiki", err.Error()), nil
+	}
+	defer unlock()
+
+	needsBoot := wiki.NeedsBootstrap(e.repoRoot)
+	stale := wiki.StaleModules(e.repoRoot, 2)
+	if !needsBoot && len(stale) == 0 {
+		return singlePromptResult("ContextOS sync wiki",
+			"Wiki and module summaries are already up to date (0 AI tokens needed). Do not rewrite any pages."), nil
+	}
+	var sb strings.Builder
+	sb.WriteString("Only update what is out of date (do NOT rewrite unchanged pages):\n")
+	if needsBoot {
+		sb.WriteString("- `architecture.md` is missing — call `cos_save_wiki_page` after reading `cos_wiki` `README.md`.\n")
+	}
+	if len(stale) > 0 {
+		fmt.Fprintf(&sb, "- Stale modules (capped at 2 to stay gentle on rate limits): %s.\n", strings.Join(moduleNames(stale), ", "))
+		sb.WriteString("  Read each module's `cos_wiki` page (`modules/<slug>.md`) and call `cos_save_wiki_summary` with a concise (<120 words) summary.\n")
+	}
+	return singlePromptResult("ContextOS sync wiki", sb.String()), nil
+}
+
+func (e *engine) promptHandoff(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS handoff", err.Error()), nil
+	}
+	defer unlock()
+
+	saved := memory.LoadHandoff(e.cosDir)
+	var sb strings.Builder
+	sb.WriteString("Before ending this session:\n")
+	if saved != nil && (saved.Focus != "" || saved.Next != "") {
+		fmt.Fprintf(&sb, "Current saved handoff — Focus: %q · Next: %q.\n", saved.Focus, saved.Next)
+		sb.WriteString("If nothing changed since that handoff, skip calling `cos_handoff` (0 tokens needed).\n")
+	}
+	sb.WriteString("Otherwise call `cos_handoff` with concise `focus`, `next`, `blockers`, `summary`, and key `files`. ")
+	sb.WriteString("If a new architectural decision was made this session and is not yet recorded, call `cos_save_decision` once.")
+	return singlePromptResult("ContextOS handoff", sb.String()), nil
+}
+
+func singlePromptResult(desc, text string) *mcp.GetPromptResult {
+	return &mcp.GetPromptResult{
+		Description: desc,
+		Messages: []*mcp.PromptMessage{{
+			Role:    "user",
+			Content: &mcp.TextContent{Text: text},
+		}},
+	}
+}
+
+func moduleNames(mods []wiki.ModuleKnowledge) []string {
+	out := make([]string, 0, len(mods))
+	for _, m := range mods {
+		out = append(out, m.Name)
+	}
+	return out
+}

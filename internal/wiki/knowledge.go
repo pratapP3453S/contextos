@@ -160,7 +160,11 @@ func buildAndWriteKnowledge(
 		var docs []string
 		ml := strings.ToLower(m)
 		for _, n := range notes {
-			if n.NoteKind == "wiki_doc" && strings.Contains(strings.ToLower(n.TargetPath), ml) {
+			// Skip generated .cos/wiki/ notes (e.g. module summaries) so saving a summary never invalidates its own hash.
+			if strings.HasPrefix(strings.ToLower(n.FilePath), ".cos/wiki/") {
+				continue
+			}
+			if n.NoteKind == "wiki_doc" && ml != "." && strings.Contains(strings.ToLower(n.TargetPath), ml) {
 				docs = append(docs, n.FilePath)
 			} else if n.TargetPath != "" && strings.HasPrefix(strings.ToLower(n.TargetPath), ml) && n.NoteKind != "qa_note" {
 				docs = append(docs, n.Title)

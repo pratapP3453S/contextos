@@ -256,7 +256,11 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	fmt.Fprintf(&sb, "saved_pct: %.1f\n", built.SavedPercent)
 	fmt.Fprintf(&sb, "skipped_count: %d\n", skipped)
 	fmt.Fprintf(&sb, "context_items: %d\n", len(built.Packed))
-	fmt.Fprintf(&sb, "response_style: %s\n\n", compiler.ResponseStyleHint(query))
+	fmt.Fprintf(&sb, "response_style: %s\n", compiler.ResponseStyleHint(query))
+	if hint := e.wikiMaintenanceHintLocked(); hint != "" {
+		sb.WriteString(hint + "\n")
+	}
+	sb.WriteString("\n")
 	sb.WriteString(built.Prompt)
 	return textResult(sb.String()), nil, nil
 }
@@ -746,9 +750,14 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 	fmt.Fprintf(&sb, "files: %v · symbols: %v · edges: %v\n", p["total_files"], p["total_symbols"], p["total_edges"])
 	fmt.Fprintf(&sb, "adrs: %v · wiki_docs: %v\n", p["adr_count"], p["wiki_doc_count"])
 	if wiki.NeedsBootstrap(e.repoRoot) {
-		fmt.Fprintf(&sb, "wiki_bootstrap: pending (call cos_wiki README.md for one-time bootstrap steps)\n")
+		fmt.Fprintf(&sb, "wiki_bootstrap: pending (call cos_wiki README.md or /cos_bootstrap for paced one-time bootstrap)\n")
 	} else {
 		fmt.Fprintf(&sb, "wiki_bootstrap: complete\n")
+	}
+	if stale := wiki.StaleModules(e.repoRoot, 2); len(stale) > 0 {
+		fmt.Fprintf(&sb, "wiki_stale_modules: next %s (update slowly via cos_save_wiki_summary)\n", strings.Join(moduleNames(stale), ", "))
+	} else {
+		fmt.Fprintf(&sb, "wiki_stale_modules: 0 (up to date)\n")
 	}
 	return textResult(strings.TrimRight(sb.String(), "\n")), nil, nil
 }

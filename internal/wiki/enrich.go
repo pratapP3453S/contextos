@@ -60,13 +60,36 @@ type SummaryStatus struct {
 }
 
 // NeedsBootstrap returns true until either the first AI provider or MCP has
-// written the core LLM Wiki pages (architecture.md + bootstrapped_at).
+// written the core LLM Wiki architecture.md page. Checking the page marker
+// directly ensures fresh clones skip re-bootstrapping even if .state.json is absent.
 func NeedsBootstrap(repoRoot string) bool {
-	st := loadSummaryState(repoRoot)
-	if st.BootstrappedAt == "" {
-		return true
-	}
 	return !isAIPage(filepath.Join(repoRoot, ".cos", "wiki", "architecture.md"))
+}
+
+// StaleModules returns modules whose structural hash is missing or differs
+// from both local .state.json and team-shared summaries.json. Passing limit>0
+// caps results so callers can pace AI updates without hitting rate limits.
+func StaleModules(repoRoot string, limit int) []ModuleKnowledge {
+	pk, ok := LoadKnowledge(repoRoot)
+	if !ok || len(pk.Modules) == 0 {
+		return nil
+	}
+	st := loadSummaryState(repoRoot)
+	var stale []ModuleKnowledge
+	for _, m := range pk.Modules {
+		hash := moduleStructuralHash(m)
+		if st.Hashes[m.Slug] == hash {
+			continue
+		}
+		if _, found := LookupSharedSummary(repoRoot, m.Slug, hash); found {
+			continue
+		}
+		stale = append(stale, m)
+		if limit > 0 && len(stale) >= limit {
+			break
+		}
+	}
+	return stale
 }
 
 // BootstrapInstructions returns a concise directive for MCP clients when the
@@ -133,7 +156,7 @@ func LoadSummaryStatus(repoRoot string) SummaryStatus {
 	var out SummaryStatus
 	out.Provider = st.Provider
 	out.Model = st.Model
-	out.Bootstrapped = st.BootstrappedAt != "" && isAIPage(filepath.Join(repoRoot, ".cos", "wiki", "architecture.md"))
+	out.Bootstrapped = isAIPage(filepath.Join(repoRoot, ".cos", "wiki", "architecture.md"))
 	out.BootstrapSource = st.BootstrapSource
 	if st.LastAIUpdate != "" {
 		if t, err := time.Parse(time.RFC3339, st.LastAIUpdate); err == nil {

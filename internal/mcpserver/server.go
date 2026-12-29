@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pratapP3453S/contextos/internal/config"
@@ -46,9 +47,10 @@ type engine struct {
 	branch     store.Branch
 	trie       *parser.SymbolTrie
 	cg         *graph.CodeGraph
-	mu         sync.Mutex
-	ready      bool
-	logger     *slog.Logger
+	mu            sync.Mutex
+	ready         bool
+	lastWikiNudge time.Time
+	logger        *slog.Logger
 }
 
 // NewServer builds the MCP server for repoRoot. When repoRoot is empty, the
@@ -93,6 +95,7 @@ func NewServer(repoRoot string) (*mcp.Server, func() error, error) {
 	})
 	registerTools(srv, e)
 	registerResource(srv, e)
+	registerPrompts(srv, e)
 	cleanup := func() error {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -160,6 +163,7 @@ func (e *engine) lockReadyForSession(ctx context.Context, session *mcp.ServerSes
 		e.cosDir = filepath.Join(root, ".cos")
 		e.branch = store.Branch{}
 		e.ready = false
+		e.lastWikiNudge = time.Time{}
 	}
 	if err := e.ensureReadyLocked(ctx); err != nil {
 		e.mu.Unlock()
@@ -299,10 +303,16 @@ func (e *engine) ensureReadyLocked(ctx context.Context) error {
 	}
 	if !e.ready || changedBranch || changedFiles {
 		_, _ = wiki.SyncWiki(ctx, e.db, e.repoRoot, e.branch.ID)
+		// Hydrate team-shared AI summaries from git before checking staleness (0 AI tokens).
+		_ = wiki.HydrateSharedSummaries(ctx, e.db, e.repoRoot)
 		if err := e.reloadLocked(ctx); err != nil {
 			return err
 		}
 		e.ready = true
+		if changedBranch || changedFiles {
+			// Reset cooldown on real repo changes; hint stays silent if no module's structural hash changed.
+			e.lastWikiNudge = time.Time{}
+		}
 	}
 	if changedFiles || changedBranch {
 		if e.logger != nil {
@@ -310,6 +320,25 @@ func (e *engine) ensureReadyLocked(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// wikiMaintenanceHintLocked returns a single paced nudge line when the wiki
+// needs bootstrap or has stale modules — at most once per 10 minutes so normal
+// calls never waste prompt tokens or hit rate limits. Caller must hold e.mu.
+func (e *engine) wikiMaintenanceHintLocked() string {
+	if !e.lastWikiNudge.IsZero() && time.Since(e.lastWikiNudge) < 10*time.Minute {
+		return ""
+	}
+	needsBoot := wiki.NeedsBootstrap(e.repoRoot)
+	stale := wiki.StaleModules(e.repoRoot, 2)
+	if !needsBoot && len(stale) == 0 {
+		return ""
+	}
+	e.lastWikiNudge = time.Now()
+	if needsBoot {
+		return "wiki_hint: bootstrap pending (when convenient, run cos_wiki README.md or /cos_bootstrap once; paced, skip unchanged pages)"
+	}
+	return "wiki_hint: stale modules (" + strings.Join(moduleNames(stale), ", ") + ") — optionally refresh via cos_save_wiki_summary"
 }
 
 // reloadLocked reloads the trie and graph for the current branch. Caller must
