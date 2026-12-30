@@ -14,6 +14,106 @@
     'main div[contenteditable="true"]'
   ];
 
+  // Inject minimal scoped animation styles once.
+  const style = document.createElement("style");
+  style.id = "cos-bridge-styles";
+  style.textContent = `
+    #cos-bridge-fab {
+      position: fixed;
+      right: 20px;
+      bottom: 88px;
+      z-index: 2147483640;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 44px;
+      height: 44px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(34, 197, 94, 0.55);
+      background: linear-gradient(145deg, rgba(11, 18, 32, 0.96), rgba(15, 29, 34, 0.96));
+      color: #e2f9ea;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(34, 197, 94, 0.15);
+      transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+    }
+    #cos-bridge-fab:hover:not(:disabled) {
+      transform: translateY(-2px);
+      border-color: #22e58b;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48), 0 0 16px rgba(34, 229, 139, 0.3);
+    }
+    #cos-bridge-fab:active:not(:disabled) {
+      transform: translateY(0) scale(0.97);
+    }
+    #cos-bridge-fab:disabled {
+      cursor: progress;
+      border-color: #22e58b;
+    }
+    #cos-bridge-fab img {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      display: block;
+    }
+    #cos-bridge-fab .cos-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 2px;
+    }
+    #cos-bridge-fab .cos-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 999px;
+      background: #22e58b;
+      animation: cosBridgeBounce 1.1s infinite ease-in-out;
+    }
+    #cos-bridge-fab .cos-dot:nth-child(2) { animation-delay: 0.16s; }
+    #cos-bridge-fab .cos-dot:nth-child(3) { animation-delay: 0.32s; }
+    @keyframes cosBridgeBounce {
+      0%, 80%, 100% { transform: scale(0.65); opacity: 0.45; }
+      40% { transform: scale(1.15); opacity: 1; }
+    }
+    #cos-bridge-toast {
+      position: fixed;
+      right: 20px;
+      bottom: 142px;
+      z-index: 2147483640;
+      max-width: 320px;
+      padding: 9px 13px;
+      border-radius: 10px;
+      background: rgba(11, 18, 32, 0.96);
+      color: #f8fafc;
+      border: 1px solid rgba(34, 197, 94, 0.5);
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 12px;
+      line-height: 1.4;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(6px);
+      pointer-events: none;
+      transition: opacity 180ms ease, transform 180ms ease;
+    }
+    #cos-bridge-toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    #cos-bridge-toast.err {
+      border-color: rgba(239, 68, 68, 0.7);
+    }
+    @media (max-width: 640px) {
+      #cos-bridge-fab { right: 12px; bottom: 76px; height: 40px; padding: 0 10px; }
+      #cos-bridge-toast { right: 12px; bottom: 124px; max-width: calc(100vw - 24px); }
+    }
+  `;
+  document.documentElement.appendChild(style);
+
   function findComposer() {
     const active = document.activeElement;
     if (active && (active.tagName === "TEXTAREA" || active.isContentEditable)) {
@@ -50,7 +150,6 @@
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return;
     }
-    // Contenteditable editors (ProseMirror / Quill / Gemini rich-textarea)
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(el);
@@ -63,57 +162,49 @@
     }
   }
 
-  // Build UI safely with DOM APIs (no innerHTML).
+  // Build floating button safely with official ContextOS logo (no innerHTML).
   const fab = document.createElement("button");
   fab.id = "cos-bridge-fab";
   fab.type = "button";
-  fab.textContent = ".cos";
   fab.title = "Inject ContextOS context into prompt (Alt+Shift+C)";
-  Object.assign(fab.style, {
-    position: "fixed",
-    right: "18px",
-    bottom: "88px",
-    zIndex: "2147483640",
-    padding: "6px 12px",
-    borderRadius: "999px",
-    border: "1px solid #22c55e",
-    background: "#0b1220",
-    color: "#e2f9ea",
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    fontSize: "12px",
-    fontWeight: "700",
-    cursor: "pointer",
-    boxShadow: "0 4px 16px rgba(0, 0, 0, 0.35)"
-  });
+  fab.setAttribute("aria-label", "Inject ContextOS context");
+
+  const logoImg = document.createElement("img");
+  logoImg.src = chrome.runtime.getURL("icon.png");
+  logoImg.alt = "ContextOS";
+
+  const dotsWrap = document.createElement("span");
+  dotsWrap.className = "cos-dots";
+  for (let i = 0; i < 3; i++) {
+    const dot = document.createElement("span");
+    dot.className = "cos-dot";
+    dotsWrap.appendChild(dot);
+  }
+
+  function setIdleUI() {
+    fab.textContent = "";
+    fab.appendChild(logoImg);
+  }
+
+  function setLoadingUI() {
+    fab.textContent = "";
+    fab.appendChild(logoImg);
+    fab.appendChild(dotsWrap);
+  }
+
+  setIdleUI();
 
   const toast = document.createElement("div");
   toast.id = "cos-bridge-toast";
-  Object.assign(toast.style, {
-    position: "fixed",
-    right: "18px",
-    bottom: "128px",
-    zIndex: "2147483640",
-    maxWidth: "320px",
-    padding: "8px 12px",
-    borderRadius: "8px",
-    background: "#0f172a",
-    color: "#f8fafc",
-    border: "1px solid #334155",
-    fontFamily: "system-ui, -apple-system, sans-serif",
-    fontSize: "12px",
-    display: "none",
-    boxShadow: "0 4px 18px rgba(0, 0, 0, 0.4)"
-  });
 
   let toastTimer = null;
   function showToast(message, isError = false) {
     toast.textContent = message;
-    toast.style.borderColor = isError ? "#ef4444" : "#22c55e";
-    toast.style.display = "block";
+    toast.className = isError ? "show err" : "show";
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
-      toast.style.display = "none";
-    }, 3500);
+      toast.className = "";
+    }, 3600);
   }
 
   let busy = false;
@@ -126,14 +217,13 @@
     }
     const rawPrompt = stripExistingContext(readText(composer));
     if (!rawPrompt) {
-      showToast("Type your task/question first, then click .cos.", true);
+      showToast("Type your task or question first, then click the ContextOS logo.", true);
       return;
     }
 
     busy = true;
-    const prevLabel = fab.textContent;
-    fab.textContent = "...";
     fab.disabled = true;
+    setLoadingUI();
     try {
       const settings = await chrome.storage.local.get({ budget: 4000, mode: "map" });
       const res = await chrome.runtime.sendMessage({
@@ -157,13 +247,14 @@
       const saved = typeof d.saved_pct === "number" && d.saved_pct > 0
         ? ` · ${Math.round(d.saved_pct)}% smaller`
         : "";
-      showToast(`ContextOS injected: ${tok} tok (${d.mode || "map"}${saved})`);
+      const proj = res.projectName ? `${res.projectName}: ` : "";
+      showToast(`${proj}${tok} tok (${d.mode || "map"}${saved})`);
     } catch {
-      showToast("Extension bridge error. Reload the tab after updating.", true);
+      showToast("Extension bridge error. Reload this tab after updating.", true);
     } finally {
       busy = false;
-      fab.textContent = prevLabel;
       fab.disabled = false;
+      setIdleUI();
     }
   }
 

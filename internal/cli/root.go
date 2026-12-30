@@ -62,6 +62,7 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(newSetupCmd())
 	root.AddCommand(newMcpCmd())
 	root.AddCommand(newBridgeCmd())
+	root.AddCommand(newNativeHostCmd())
 	root.AddCommand(newProvidersCmd())
 	root.AddCommand(newGraphCmd())
 	root.AddCommand(newOrchestrateCmd())

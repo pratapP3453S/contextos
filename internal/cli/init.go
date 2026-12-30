@@ -251,9 +251,9 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 }
 
 // maybeUpdateGitignore asks permission (unless --yes) before appending only
-// missing local ContextOS entries (.cos/index.db*, .cos/cache/, NOW.md) to .gitignore.
+// missing local ContextOS entries (.cos/index.db*, .cos/cache/, NOW.md, bridge.token) to .gitignore.
 func maybeUpdateGitignore(repo string, opts InitOptions) {
-	required := []string{".cos/index.db*", ".cos/cache/", ".cos/wiki/NOW.md"}
+	required := []string{".cos/index.db*", ".cos/cache/", ".cos/wiki/NOW.md", ".cos/bridge.token"}
 	giPath := filepath.Join(repo, ".gitignore")
 	existing := ""
 	if data, err := os.ReadFile(giPath); err == nil {

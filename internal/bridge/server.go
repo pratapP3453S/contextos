@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,47 @@ import (
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/verify"
 )
+
+//go:embed openapi.json
+var openAPISpec []byte
+
+const docsHTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ContextOS Bridge API Docs</title>
+<style>
+body{margin:0;background:#070c15;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;line-height:1.5}
+main{max-width:920px;margin:0 auto;padding:32px 20px}
+h1{margin:0 0 6px;font-size:24px} .sub{color:#94a3b8;font-size:13px;margin:0 0 22px}
+.ep{border:1px solid #1e293b;background:#0d1526;border-radius:10px;margin-bottom:12px;overflow:hidden}
+.ep summary{padding:12px 14px;cursor:pointer;display:flex;align-items:center;gap:10px;font-family:ui-monospace,monospace;font-size:13px}
+.m{padding:2px 8px;border-radius:5px;font-weight:700;font-size:11px;min-width:44px;text-align:center}
+.GET{background:#14532d;color:#86efac} .POST{background:#1e3a8a;color:#93c5fd}
+.b{padding:12px 14px;border-top:1px solid #1e293b;font-size:13px}
+pre{background:#060a12;padding:10px;border-radius:6px;overflow:auto;font-size:12px;color:#cbd5e1}
+.auth{font-size:10px;color:#fbbf24;margin-left:auto} a{color:#4ade80}
+</style></head><body><main>
+<h1>ContextOS Bridge API <small style="color:#4ade80;font-size:14px">OpenAPI 3.1</small></h1>
+<p class="sub">Loopback-only (127.0.0.1) read-only gateway · <a href="/openapi.json">/openapi.json</a></p>
+<div id="list"></div></main><script>
+fetch('/openapi.json').then(r=>r.json()).then(spec=>{
+  const root=document.getElementById('list');
+  Object.entries(spec.paths||{}).forEach(([p,methods])=>{
+    Object.entries(methods).forEach(([m,info])=>{
+      const d=document.createElement('details');d.className='ep';
+      const s=document.createElement('summary');
+      const b=document.createElement('span');b.className='m '+m.toUpperCase();b.textContent=m.toUpperCase();
+      const t=document.createElement('span');t.textContent=p+' — '+(info.summary||'');
+      s.append(b,t);
+      if(info.security){const a=document.createElement('span');a.className='auth';a.textContent='Bearer';s.append(a);}
+      const body=document.createElement('div');body.className='b';
+      const desc=document.createElement('p');desc.textContent=info.description||info.summary||'';body.append(desc);
+      const ex=info.requestBody?.content?.['application/json']?.schema;
+      if(ex){const pre=document.createElement('pre');pre.textContent='Request schema:\n'+JSON.stringify(ex,null,2);body.append(pre);}
+      d.append(s,body);root.append(d);
+    });
+  });
+});
+</script></body></html>`
 
 const (
 	DefaultHost      = "127.0.0.1"
@@ -176,6 +218,16 @@ func (s *Server) Close() error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(openAPISpec)
+	})
+	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(docsHTML))
+	})
 	mux.HandleFunc("GET /v1/status", s.requireAuth(s.handleStatus))
 	mux.HandleFunc("POST /v1/context", s.requireAuth(s.handleContext))
 	mux.HandleFunc("POST /v1/blast-radius", s.requireAuth(s.handleBlastRadius))

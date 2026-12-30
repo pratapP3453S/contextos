@@ -63,5 +63,45 @@ func newBridgeCmd() *cobra.Command {
 	cmd.Flags().IntVar(&port, "port", bridge.DefaultPort, "local port to listen on")
 	cmd.Flags().StringVar(&token, "token", "", "override bearer token (default: read/create .cos/bridge.token)")
 	cmd.Flags().BoolVar(&rotate, "rotate-token", false, "regenerate .cos/bridge.token before starting")
+	cmd.AddCommand(newBridgeInstallNativeCmd())
 	return cmd
+}
+
+func newBridgeInstallNativeCmd() *cobra.Command {
+	var extID string
+	cmd := &cobra.Command{
+		Use:   "install-native",
+		Short: "Register the ContextOS Native Messaging host for Chrome and Edge",
+		Long:  "Registers com.contextos.bridge so the browser extension can talk directly to cos over stdin/stdout with no HTTP server or Bearer token.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			exePath, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			written, err := bridge.InstallNativeHost(exePath, extID)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stdout, "Registered ContextOS Native Messaging host:")
+			for _, p := range written {
+				fmt.Fprintln(os.Stdout, "  -", p)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&extID, "ext-id", bridge.DefaultExtensionID, "Chrome/Edge extension ID")
+	return cmd
+}
+
+func newNativeHostCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "native-host",
+		Short:  "Run the Chrome/Edge Native Messaging host over stdio",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return bridge.RunNativeHost(cmd.Context(), os.Stdin, os.Stdout, Version)
+		},
+	}
 }
