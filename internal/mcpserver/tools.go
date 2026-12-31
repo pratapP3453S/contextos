@@ -27,6 +27,7 @@ type contextInput struct {
 	Budget      int      `json:"budget,omitempty" jsonschema:"token budget (default from config)"`
 	Files       []string `json:"files,omitempty" jsonschema:"optional file paths to prioritize"`
 	IncludeCode bool     `json:"include_code,omitempty" jsonschema:"include raw code bodies (default false: return briefing plus file/line/signature map so you read only needed lines with your own file tools)"`
+	SessionID   string   `json:"session_id,omitempty" jsonschema:"optional chat session id to persist working memory (active files/symbols/topic) across follow-up turns"`
 }
 
 type blastInput struct {
@@ -229,12 +230,9 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	if len(in.Files) > 0 {
 		compileQuery = query + " " + strings.Join(in.Files, " ")
 	}
-	var built compiler.BuildResult
-	if in.IncludeCode {
-		built, err = compiler.BuildContext(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget)
-	} else {
-		built, err = compiler.BuildContextMap(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget)
-	}
+	built, err := compiler.BuildContextWithOptions(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget, in.IncludeCode, compiler.BuildOptions{
+		SessionID: in.SessionID,
+	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -754,6 +752,9 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 		fmt.Fprintf(&sb, "wiki_stale_modules: next %s (update slowly via cos_save_wiki_summary)\n", strings.Join(moduleNames(stale), ", "))
 	} else {
 		fmt.Fprintf(&sb, "wiki_stale_modules: 0 (up to date)\n")
+	}
+	if latest := cachedUpdateAvailable(ctx, ServerVersion); latest != "" {
+		fmt.Fprintf(&sb, "update_available: %s (current v%s) — run 'cos update'\n", latest, ServerVersion)
 	}
 	return textResult(strings.TrimRight(sb.String(), "\n")), nil, nil
 }

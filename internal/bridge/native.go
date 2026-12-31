@@ -42,6 +42,7 @@ type NativeRequest struct {
 	Limit        int    `json:"limit,omitempty"`
 	Scope        string `json:"scope,omitempty"`
 	IncludeCode  bool   `json:"include_code,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
 	Diff         string `json:"diff,omitempty"`
 	RunTypecheck bool   `json:"run_typecheck,omitempty"`
 }
@@ -191,12 +192,9 @@ func HandleNativeRequest(ctx context.Context, req NativeRequest, version string)
 		if budget > MaxContextBudget {
 			budget = MaxContextBudget
 		}
-		var res compiler.BuildResult
-		if req.IncludeCode {
-			res, err = compiler.BuildContext(ctx, db, absRepo, branch.ID, query, budget)
-		} else {
-			res, err = compiler.BuildContextMap(ctx, db, absRepo, branch.ID, query, budget)
-		}
+		res, err := compiler.BuildContextWithOptions(ctx, db, absRepo, branch.ID, query, budget, req.IncludeCode, compiler.BuildOptions{
+			SessionID: req.SessionID,
+		})
 		if err != nil {
 			return NativeResponse{OK: false, Error: err.Error()}
 		}

@@ -130,6 +130,67 @@ var stopWords = map[string]bool{
 	"of": true, "in": true, "on": true, "is": true, "it": true, "a": true, "an": true,
 	"or": true, "be": true, "do": true, "we": true, "me": true, "my": true, "i": true,
 	"should": true, "when": true, "where": true, "which": true, "all": true,
+	// Conversational fillers that match random comments/docstrings in large repos.
+	"explain": true, "shortly": true, "very": true, "just": true, "check": true,
+	"tell": true, "show": true, "give": true, "list": true, "work": true,
+	"works": true, "working": true, "like": true, "want": true, "need": true,
+	"also": true, "then": true, "there": true, "here": true, "some": true,
+	"more": true, "actually": true, "basically": true, "help": true, "know": true,
+	"did": true, "done": true, "get": true, "got": true, "still": true,
+	"but": true, "now": true, "really": true, "maybe": true, "thing": true,
+	"things": true, "way": true, "part": true, "case": true, "used": true,
+	"have": true, "has": true, "had": true, "been": true, "will": true,
+	"would": true, "could": true, "only": true, "so": true, "if": true,
+	"as": true, "at": true, "by": true, "not": true, "no": true, "its": true,
+}
+
+var followUpLeadWords = map[string]bool{
+	"but": true, "and": true, "so": true, "then": true, "also": true,
+	"it": true, "this": true, "that": true, "they": true, "those": true,
+	"why": true, "how": true, "what": true, "where": true, "which": true,
+}
+
+// FollowUpSearchQuery prepends up to 4 keywords from the most recent prior user
+// prompt when currentQuery looks like a short follow-up (e.g. "but how is it
+// triggering?"), so index search stays anchored to the active topic.
+func FollowUpSearchQuery(currentQuery string, priorUserMessages []string) string {
+	cur := strings.TrimSpace(currentQuery)
+	if cur == "" || len(priorUserMessages) == 0 {
+		return cur
+	}
+	curKws := ExtractKeywords(cur)
+	firstWord := ""
+	if fields := strings.Fields(strings.ToLower(cur)); len(fields) > 0 {
+		firstWord = strings.Trim(fields[0], ".,!?;:\"'()")
+	}
+	isFollowUp := len(curKws) <= 2 || (followUpLeadWords[firstWord] && len(curKws) <= 4)
+	if !isFollowUp {
+		return cur
+	}
+	seen := map[string]bool{}
+	for _, k := range curKws {
+		seen[k] = true
+	}
+	var carry []string
+	for i := len(priorUserMessages) - 1; i >= 0 && len(carry) < 4; i-- {
+		for _, k := range ExtractKeywords(priorUserMessages[i]) {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			carry = append(carry, k)
+			if len(carry) >= 4 {
+				break
+			}
+		}
+		if len(carry) > 0 {
+			break
+		}
+	}
+	if len(carry) == 0 {
+		return cur
+	}
+	return strings.Join(carry, " ") + " " + cur
 }
 
 // ExtractKeywords returns lowercase query tokens, dropping stop words.
@@ -150,19 +211,43 @@ func ExtractKeywords(query string) []string {
 	return out
 }
 
+// BuildOptions controls optional per-chat working memory persistence.
+type BuildOptions struct {
+	SessionID string // optional CLI conversation_id, MCP session_id, or web chat ID
+}
+
 // BuildContext compiles a small prompt for query under budget tokens.
 func BuildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int) (BuildResult, error) {
-	return buildContext(ctx, db, repoRoot, branchID, query, budget, true)
+	return buildContext(ctx, db, repoRoot, branchID, query, budget, true, BuildOptions{})
 }
 
 // BuildContextMap compiles a budgeted briefing + navigation map (file paths, line
 // ranges, signatures, roles) without raw code bodies, for MCP agents that have
 // their own file-reading tools.
 func BuildContextMap(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int) (BuildResult, error) {
-	return buildContext(ctx, db, repoRoot, branchID, query, budget, false)
+	return buildContext(ctx, db, repoRoot, branchID, query, budget, false, BuildOptions{})
 }
 
-func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int, includeCode bool) (BuildResult, error) {
+// BuildContextWithOptions compiles context using optional per-chat working memory
+// (conversation_state) for state-first follow-up retrieval across 20+ turns.
+func BuildContextWithOptions(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int, includeCode bool, opts BuildOptions) (BuildResult, error) {
+	return buildContext(ctx, db, repoRoot, branchID, query, budget, includeCode, opts)
+}
+
+func isShortFollowUp(query string, keywords []string) bool {
+	if len(keywords) <= 2 {
+		return true
+	}
+	if fields := strings.Fields(strings.ToLower(strings.TrimSpace(query))); len(fields) > 0 {
+		first := strings.Trim(fields[0], ".,!?;:\"'()")
+		if followUpLeadWords[first] && len(keywords) <= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query string, budget int, includeCode bool, opts BuildOptions) (BuildResult, error) {
 	res := BuildResult{Budget: budget}
 	if budget <= 0 {
 		budget = 8000
@@ -170,6 +255,31 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	}
 	keywords := ExtractKeywords(query)
 	qLower := strings.ToLower(query)
+
+	// Load per-chat working memory if a session ID is provided.
+	sessionID := strings.TrimSpace(opts.SessionID)
+	var prevState store.ConversationState
+	var hasPrevState bool
+	if sessionID != "" {
+		if st, ok, serr := db.GetConversationState(ctx, sessionID); serr == nil && ok {
+			prevState = st
+			hasPrevState = true
+		}
+	}
+	followUp := hasPrevState && isShortFollowUp(query, keywords)
+	if followUp && prevState.Topic != "" {
+		// Merge topic keywords for memory/FTS lookup without losing current query terms.
+		seenKw := map[string]bool{}
+		for _, k := range keywords {
+			seenKw[k] = true
+		}
+		for _, tk := range ExtractKeywords(prevState.Topic) {
+			if !seenKw[tk] {
+				seenKw[tk] = true
+				keywords = append(keywords, tk)
+			}
+		}
+	}
 
 	// Load (or reuse validated cached) file rows and branch dependency graph.
 	fileRows, cg, err := loadBranchSnapshot(ctx, db, branchID)
@@ -191,7 +301,20 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			}
 		}
 	}
+	// State-first anchoring: on follow-up turns, seed active files from this chat's
+	// persistent working set so turn #30 still stays anchored to turn #11.
+	if followUp && (prevState.BranchID == "" || prevState.BranchID == branchID) {
+		for i, p := range prevState.ActiveFiles {
+			if i >= 6 {
+				break
+			}
+			if f, ok := fileIDByPath[p]; ok {
+				anchorFiles[f.ID] = true
+			}
+		}
+	}
 
+	weakFTSSymbols := map[int64]store.SymbolTrieRow{}
 	for _, kw := range keywords {
 		exact, err := db.FindSymbolsExactOnBranch(ctx, branchID, kw)
 		if err != nil {
@@ -207,11 +330,23 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 		for _, r := range prefixed {
 			anchorSymbols[r.ID] = r
 		}
-		hits, err := db.SearchSymbolsFTSOnBranch(ctx, branchID, kw, 10)
-		if err == nil {
-			for _, h := range hits {
-				anchorSymbols[h.ID] = h.SymbolTrieRow
+		// Keep FTS5 hits separate so weak docstring/comment matches never drown out
+		// exact/prefix symbol matches or explode into unrelated BFS neighborhoods.
+		if len(exact) == 0 && len(prefixed) == 0 {
+			if hits, err := db.SearchSymbolsFTSOnBranch(ctx, branchID, kw, 5); err == nil {
+				for i, h := range hits {
+					if i >= 3 {
+						break
+					}
+					weakFTSSymbols[h.ID] = h.SymbolTrieRow
+				}
 			}
+		}
+	}
+	// Promote weak FTS hits only when no strong symbol or file anchors matched.
+	if len(anchorSymbols) == 0 && len(anchorFiles) == 0 && len(weakFTSSymbols) > 0 {
+		for id, r := range weakFTSSymbols {
+			anchorSymbols[id] = r
 		}
 	}
 
@@ -573,6 +708,48 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	packed = append(packed, rp...)
 	res.Packed = reorderPacked(packed, cg)
 	res.UsedTokens = briefingUsed + rused
+
+	// Persist compact per-chat working memory (zero AI tokens) when SessionID is set.
+	if sessionID != "" {
+		var nextFiles, nextSyms, nextMem []string
+		for _, p := range res.Packed {
+			switch p.Candidate.ItemKind {
+			case "file":
+				if f, ok := cg.FilesByID[p.Candidate.FileID]; ok && f.Path != "" {
+					nextFiles = append(nextFiles, f.Path)
+				}
+			case "symbol":
+				if f, ok := cg.FilesByID[p.Candidate.FileID]; ok && f.Path != "" {
+					nextFiles = append(nextFiles, f.Path)
+				}
+				if ref := p.Candidate.DisplayRef; ref != "" {
+					nextSyms = append(nextSyms, ref)
+				}
+			case "memory_note":
+				if p.Candidate.MemoryID != "" {
+					nextMem = append(nextMem, p.Candidate.MemoryID)
+				}
+			}
+		}
+		// Keep prior topic on short follow-ups; refresh it when the user starts a new topic.
+		topic := strings.TrimSpace(query)
+		if followUp && prevState.Topic != "" {
+			topic = prevState.Topic
+		}
+		if len(nextFiles) > 0 || len(nextSyms) > 0 || len(nextMem) > 0 || topic != "" {
+			if followUp && len(nextFiles) == 0 {
+				nextFiles = prevState.ActiveFiles
+			}
+			_ = db.SaveConversationState(ctx, store.ConversationState{
+				ConversationID: sessionID,
+				BranchID:       branchID,
+				Topic:          topic,
+				ActiveFiles:    nextFiles,
+				ActiveSymbols:  nextSyms,
+				ActiveMemory:   nextMem,
+			})
+		}
+	}
 
 	// Realistic grep-first baseline: count full raw tokens ONLY for the core
 	// anchor files (Priority >= 100, capped at top 6), matching what a smart AI

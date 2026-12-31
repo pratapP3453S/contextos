@@ -452,6 +452,7 @@ type contextReq struct {
 	Query       string `json:"query"`
 	Budget      int    `json:"budget,omitempty"`
 	IncludeCode bool   `json:"include_code,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
 }
 
 func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
@@ -480,12 +481,9 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	var res compiler.BuildResult
-	if req.IncludeCode {
-		res, err = compiler.BuildContext(ctx, db, s.repoRoot, branch.ID, query, budget)
-	} else {
-		res, err = compiler.BuildContextMap(ctx, db, s.repoRoot, branch.ID, query, budget)
-	}
+	res, err := compiler.BuildContextWithOptions(ctx, db, s.repoRoot, branch.ID, query, budget, req.IncludeCode, compiler.BuildOptions{
+		SessionID: req.SessionID,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

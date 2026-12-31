@@ -161,6 +161,17 @@ CREATE TABLE IF NOT EXISTS patches (
     decided_at         INTEGER
 );
 
+-- Per-chat working memory (shared across CLI conversations, MCP sessions, and web bridge chats).
+CREATE TABLE IF NOT EXISTS conversation_state (
+    conversation_id   TEXT PRIMARY KEY,
+    branch_id         TEXT REFERENCES branches(id) ON DELETE SET NULL,
+    topic             TEXT NOT NULL DEFAULT '',
+    active_files_json TEXT NOT NULL DEFAULT '[]',
+    active_syms_json  TEXT NOT NULL DEFAULT '[]',
+    active_mem_json   TEXT NOT NULL DEFAULT '[]',
+    updated_at        INTEGER NOT NULL
+);
+
 -- E. FULL-TEXT SEARCH (FTS5)
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
     symbol_id UNINDEXED,

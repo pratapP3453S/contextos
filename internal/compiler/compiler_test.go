@@ -188,3 +188,84 @@ func TestBuildContextNoMatchDoesNotAddRandomFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractKeywordsDropsConversationalFillers(t *testing.T) {
+	got := ExtractKeywords("can you please explain me very shortly about how the notifications in fablab working? like how it is triggering")
+	want := []string{"notifications", "fablab", "triggering"}
+	if len(got) != len(want) {
+		t.Fatalf("ExtractKeywords = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ExtractKeywords[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestFollowUpSearchQueryCarriesPriorTopic(t *testing.T) {
+	prior := []string{"can you please explain me very shortly about how the notifications in fablab working?"}
+	got := FollowUpSearchQuery("but how it is triggering?", prior)
+	if !strings.Contains(got, "notifications") || !strings.Contains(got, "triggering") {
+		t.Fatalf("expected prior topic carried into follow-up query, got %q", got)
+	}
+
+	// Self-contained query with >= 3 domain keywords stays untouched.
+	self := "refactor invoice pdf generator tax calculation"
+	if gotSelf := FollowUpSearchQuery(self, prior); gotSelf != self {
+		t.Fatalf("expected self-contained query untouched, got %q", gotSelf)
+	}
+}
+
+func TestConversationStateFollowUpAnchoring(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "auth.go"), []byte("package auth\n\nfunc AuthFunc(s string) bool { return s != \"\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(repo, ".cos", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	branchID, err := db.UpsertBranch(ctx, "main", "sha1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReplaceParsedFile(ctx, branchID, store.ParsedFileRecord{
+		Path: "auth.go", Language: "go", ContentHash: "h1", SizeBytes: 60, TokenCount: 15, IndexedAt: 1,
+		Symbols: []store.ParsedSymbolRecord{{
+			LocalIdx: 0, ParentLocalIdx: -1, Name: "AuthFunc", QualifiedName: "auth.AuthFunc",
+			Kind: "function", Signature: "func AuthFunc(s string) bool", StartLine: 3, EndLine: 3,
+			SigTokens: 8, BodyTokens: 15, BodyHash: "b1",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts := BuildOptions{SessionID: "web:chatgpt.com:/c/test-123"}
+
+	// Turn 1: explicit topic touches AuthFunc / auth.go.
+	r1, err := BuildContextWithOptions(ctx, db, repo, branchID, "how does AuthFunc validate?", 4000, false, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r1.Prompt, "AuthFunc") {
+		t.Fatalf("turn 1 missing AuthFunc:\n%s", r1.Prompt)
+	}
+	st, ok, err := db.GetConversationState(ctx, opts.SessionID)
+	if err != nil || !ok || len(st.ActiveFiles) == 0 {
+		t.Fatalf("expected conversation_state persisted after turn 1, ok=%v st=%+v err=%v", ok, st, err)
+	}
+
+	// Turn 2: vague follow-up repeating ZERO keywords from turn 1 must still stay anchored!
+	r2, err := BuildContextWithOptions(ctx, db, repo, branchID, "but when is it triggered?", 4000, false, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r2.Prompt, "auth.go") && !strings.Contains(r2.Prompt, "AuthFunc") {
+		t.Fatalf("turn 2 lost per-chat working memory on follow-up:\n%s", r2.Prompt)
+	}
+	st2, _, _ := db.GetConversationState(ctx, opts.SessionID)
+	if st2.Topic != st.Topic {
+		t.Fatalf("expected follow-up to preserve topic %q, got %q", st.Topic, st2.Topic)
+	}
+}

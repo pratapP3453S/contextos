@@ -193,8 +193,22 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		emit("pack", "done", "Reused cached context", fmt.Sprintf("%d / %d tok (0ms local)", compiled.UsedTokens, compiled.Budget), compiled.UsedTokens, 0)
 		recordStage("cache", "ok", fmt.Sprintf("reused %d tok", compiled.UsedTokens), 0)
 	default:
-		emit("search", "running", "Searching index", opts.Query, 0, 0)
-		compiled, err = compiler.BuildContext(ctx, db, opts.Repo, branch.ID, opts.Query, cfg.TokenBudget)
+		searchQuery := opts.Query
+		if opts.ConversationID != "" {
+			if priorMsgs, merr := db.LoadMessagesWithInheritance(ctx, opts.ConversationID, 6); merr == nil {
+				var priorUsers []string
+				for _, pm := range priorMsgs {
+					if pm.Role == "user" && strings.TrimSpace(pm.Content) != "" {
+						priorUsers = append(priorUsers, pm.Content)
+					}
+				}
+				searchQuery = compiler.FollowUpSearchQuery(opts.Query, priorUsers)
+			}
+		}
+		emit("search", "running", "Searching index", searchQuery, 0, 0)
+		compiled, err = compiler.BuildContextWithOptions(ctx, db, opts.Repo, branch.ID, searchQuery, cfg.TokenBudget, true, compiler.BuildOptions{
+			SessionID: opts.ConversationID,
+		})
 		if err != nil {
 			emit("search", "error", "Search failed", err.Error(), 0, time.Since(packStart).Milliseconds())
 			return result, err
