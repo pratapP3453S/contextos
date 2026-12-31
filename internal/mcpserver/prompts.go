@@ -14,6 +14,18 @@ import (
 // Every prompt checks local state first so clean repos spend 0 AI tokens.
 func registerPrompts(srv *mcp.Server, e *engine) {
 	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos",
+		Title:       "ContextOS smart assistant",
+		Description: "One smart command: checks .cos health, bootstrap/stale wiki status, and available updates locally (0 tokens when clean), and guides cos_context / end-of-task handoff.",
+	}, e.promptCos)
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos-web",
+		Title:       "ContextOS web AI chats",
+		Description: "Lists saved browser-extension web AI chats (ChatGPT, Claude, Gemini, etc.) so you can resume any one without polluting fresh chats.",
+	}, e.promptResumeWeb)
+
+	srv.AddPrompt(&mcp.Prompt{
 		Name:        "cos_bootstrap",
 		Title:       "ContextOS bootstrap wiki",
 		Description: "One-time paced LLM Wiki bootstrap. Reports 'already up to date' with 0 AI tokens if architecture.md and core summaries already exist.",
@@ -36,6 +48,49 @@ func registerPrompts(srv *mcp.Server, e *engine) {
 		Title:       "ContextOS resume web AI chat",
 		Description: "Lists saved browser-extension web AI chats (ChatGPT, Claude, Gemini, etc.) so you can pick one to continue inside this session without polluting fresh chats.",
 	}, e.promptResumeWeb)
+}
+
+func (e *engine) promptCos(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS", err.Error()), nil
+	}
+	defer unlock()
+
+	needsBoot := wiki.NeedsBootstrap(e.repoRoot)
+	allStale := wiki.StaleModules(e.repoRoot, 0)
+	const cosBatchCap = 10
+	stale := allStale
+	remaining := 0
+	if len(allStale) > cosBatchCap {
+		stale = allStale[:cosBatchCap]
+		remaining = len(allStale) - cosBatchCap
+	}
+	update := cachedUpdateAvailable(ctx, ServerVersion)
+	st := e.db.GetBranchSyncStatus(ctx, e.branch.ID)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "ContextOS status on branch `%s` (%s):\n", e.branch.Name, shortSHA(e.branch.HeadSHA))
+	if st.IsSyncingOrBehind() {
+		sb.WriteString("- Sync: background sync in progress or snapshot behind HEAD (wait a moment or run `cos sync`).\n")
+	}
+	if update != "" {
+		fmt.Fprintf(&sb, "- Update available: %s (tell the user they can run `cos update`).\n", update)
+	}
+	if needsBoot {
+		sb.WriteString("- Bootstrap needed: read `README.md`, `file-map.md`, and `dependencies.md` via `cos_wiki`, then save `architecture.md` and `conventions.md` via `cos_save_wiki_page`.\n")
+	}
+	if len(stale) > 0 {
+		fmt.Fprintf(&sb, "- Stale modules (%d of %d): %s. Read only those pages via `cos_wiki` (indexed in `knowledge.json`). Only call `cos_save_wiki_summary` (<120 words) if a module's intent, API, or behavior changed meaningfully (>10%%); patch only the changed facts while keeping unchanged details intact, and skip minor/cosmetic changes.\n", len(stale), len(allStale), strings.Join(moduleRefs(stale), ", "))
+		if remaining > 0 {
+			fmt.Fprintf(&sb, "- %d more stale module(s) remain — next `/cos` run will continue automatically.\n", remaining)
+		}
+	}
+	if !needsBoot && len(stale) == 0 && !st.IsSyncingOrBehind() {
+		sb.WriteString("- Already up to date (0 write tokens needed).\n")
+	}
+	sb.WriteString("For any coding question/task, call `cos_context` first, use `cos_blast_radius` before editing shared code, and call `cos_handoff` when finishing a task or stopping on a blocker.")
+	return singlePromptResult("ContextOS", sb.String()), nil
 }
 
 func (e *engine) promptBootstrap(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
@@ -137,6 +192,18 @@ func moduleNames(mods []wiki.ModuleKnowledge) []string {
 	out := make([]string, 0, len(mods))
 	for _, m := range mods {
 		out = append(out, m.Name)
+	}
+	return out
+}
+
+func moduleRefs(mods []wiki.ModuleKnowledge) []string {
+	out := make([]string, 0, len(mods))
+	for _, m := range mods {
+		if m.Slug != "" {
+			out = append(out, fmt.Sprintf("%s (`modules/%s.md`)", m.Name, m.Slug))
+		} else {
+			out = append(out, m.Name)
+		}
 	}
 	return out
 }

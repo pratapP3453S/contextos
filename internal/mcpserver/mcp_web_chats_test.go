@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pratapP3453S/contextos/internal/store"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 )
 
 func TestWebChatsToolAndPrompt(t *testing.T) {
@@ -59,5 +60,21 @@ func TestWebChatsToolAndPrompt(t *testing.T) {
 	p := getPromptText(t, session, "cos_resume_web")
 	if !strings.Contains(p, "cos_web_chats") {
 		t.Fatalf("unexpected cos_resume_web prompt:\n%s", p)
+	}
+	pw := getPromptText(t, session, "cos-web")
+	if !strings.Contains(pw, "cos_web_chats") {
+		t.Fatalf("unexpected cos-web prompt:\n%s", pw)
+	}
+	pc := getPromptText(t, session, "cos")
+	if !strings.Contains(pc, "ContextOS status on branch") || !strings.Contains(pc, "cos_context") {
+		t.Fatalf("unexpected cos prompt:\n%s", pc)
+	}
+
+	refs := moduleRefs([]wiki.ModuleKnowledge{
+		{Name: "apps/dms", Slug: "apps-dms"},
+		{Name: "plain"},
+	})
+	if len(refs) != 2 || refs[0] != "apps/dms (`modules/apps-dms.md`)" || refs[1] != "plain" {
+		t.Fatalf("unexpected moduleRefs: %#v", refs)
 	}
 }

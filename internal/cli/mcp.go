@@ -19,10 +19,12 @@ func newMcpCmd() *cobra.Command {
 		Long: `Run the ContextOS Model Context Protocol server over stdio. Stdout carries JSON-RPC only; logs go to stderr.
 
 MCP Slash Prompts (exposed as / commands in supporting hosts):
+  /cos              Smart check (status, bootstrap, stale wiki, updates) + task guide
+  /cos-web          List and resume a saved browser-extension web AI chat
   /cos_bootstrap    One-time paced LLM Wiki bootstrap
   /cos_sync_wiki    Refresh only stale/changed module summaries
   /cos_handoff      Save focus, next steps, blockers & key files to NOW.md
-  /cos_resume_web   List and resume a saved browser-extension web AI chat
+  /cos_resume_web   Alias of /cos-web
 
 MCP Tools (called automatically by the host AI):
   cos_context, cos_blast_radius, cos_why, cos_search, cos_status,
