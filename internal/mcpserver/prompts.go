@@ -30,6 +30,12 @@ func registerPrompts(srv *mcp.Server, e *engine) {
 		Title:       "ContextOS save handoff",
 		Description: "Saves a concise zero-token session handoff via cos_handoff (and any new architectural decision) so the next session starts briefed.",
 	}, e.promptHandoff)
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos_resume_web",
+		Title:       "ContextOS resume web AI chat",
+		Description: "Lists saved browser-extension web AI chats (ChatGPT, Claude, Gemini, etc.) so you can pick one to continue inside this session without polluting fresh chats.",
+	}, e.promptResumeWeb)
 }
 
 func (e *engine) promptBootstrap(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
@@ -103,6 +109,18 @@ func (e *engine) promptHandoff(ctx context.Context, req *mcp.GetPromptRequest) (
 	sb.WriteString("Otherwise call `cos_handoff` with concise `focus`, `next`, `blockers`, `summary`, and key `files`. ")
 	sb.WriteString("If a new architectural decision was made this session and is not yet recorded, call `cos_save_decision` once.")
 	return singlePromptResult("ContextOS handoff", sb.String()), nil
+}
+
+func (e *engine) promptResumeWeb(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS resume web chat", err.Error()), nil
+	}
+	defer unlock()
+	return singlePromptResult("ContextOS resume web chat",
+		"1. Call `cos_web_chats` (with no arguments) to list saved browser-extension chats from `.cos/index.db`.\n"+
+			"2. Present the numbered list (source, topic, timestamp, file count) and ask the user which chat they want to resume.\n"+
+			"3. After the user picks one, call `cos_web_chats` with that `session_id` and continue seamlessly from its active files and topic."), nil
 }
 
 func singlePromptResult(desc, text string) *mcp.GetPromptResult {

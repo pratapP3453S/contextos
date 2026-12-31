@@ -33,5 +33,34 @@ func migrateConversations(db *sql.DB) error {
 	// index
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_convs_parent ON conversations(parent_conv_id, parent_message_id)")
 	_ = cols
+	return migrateConversationState(db)
+}
+
+// migrateConversationState idempotently adds the source column to existing DBs.
+func migrateConversationState(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(conversation_state)")
+	if err != nil {
+		return nil // table may not exist on very old DBs
+	}
+	defer rows.Close()
+	hasSource := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "source" {
+			hasSource = true
+		}
+	}
+	if !hasSource {
+		if _, err := db.Exec("ALTER TABLE conversation_state ADD COLUMN source TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_conv_state_source ON conversation_state(source, updated_at)")
 	return nil
 }

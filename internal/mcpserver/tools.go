@@ -83,6 +83,11 @@ type handoffInput struct {
 	Clear    bool     `json:"clear,omitempty" jsonschema:"clear the saved handoff (e.g. task finished) instead of saving a new one"`
 }
 
+type webChatsInput struct {
+	SessionID string `json:"session_id,omitempty" jsonschema:"optional session_id returned by listing to load that specific web AI chat's context"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum chats to list when session_id is omitted (default 15)"`
+}
+
 // registerTools adds the ContextOS tools to the MCP server.
 func registerTools(srv *mcp.Server, e *engine) {
 	mcp.AddTool(srv, &mcp.Tool{
@@ -133,6 +138,13 @@ func registerTools(srv *mcp.Server, e *engine) {
 		Description: "Show repository branch, architecture patterns, workspaces, frameworks, indexed counts, memory notes and wiki docs.",
 		Annotations: readOnlyAnnotations("ContextOS status"),
 	}, e.toolStatus)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "cos_web_chats",
+		Title:       "ContextOS web AI chats",
+		Description: "List saved browser-extension web AI chats (ChatGPT, Claude, Gemini, etc.) stored in .cos/index.db, or pass session_id to load one specific chat's topic, active files, and symbols on demand without polluting new chats.",
+		Annotations: readOnlyAnnotations("ContextOS web AI chats"),
+	}, e.toolWebChats)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "cos_wiki",
@@ -232,6 +244,7 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	}
 	built, err := compiler.BuildContextWithOptions(ctx, e.db, e.repoRoot, e.branch.ID, compileQuery, budget, in.IncludeCode, compiler.BuildOptions{
 		SessionID: in.SessionID,
+		Source:    "mcp",
 	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
@@ -757,6 +770,80 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 		fmt.Fprintf(&sb, "update_available: %s (current v%s) — run 'cos update'\n", latest, ServerVersion)
 	}
 	return textResult(strings.TrimRight(sb.String(), "\n")), nil, nil
+}
+
+// ----- cos_web_chats -----
+
+func (e *engine) toolWebChats(ctx context.Context, req *mcp.CallToolRequest, in webChatsInput) (*mcp.CallToolResult, any, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	defer unlock()
+
+	if sid := strings.TrimSpace(in.SessionID); sid != "" {
+		st, ok, gerr := e.db.GetConversationState(ctx, sid)
+		if gerr != nil {
+			return errorResult(gerr.Error()), nil, nil
+		}
+		if !ok {
+			return errorResult("No saved web AI chat found for session_id: " + sid), nil, nil
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Web AI Chat: %s\n", st.Topic)
+		fmt.Fprintf(&sb, "source: %s\n", st.Source)
+		fmt.Fprintf(&sb, "session_id: %s\n", st.ConversationID)
+		if st.UpdatedAt > 0 {
+			fmt.Fprintf(&sb, "updated: %s\n", time.UnixMilli(st.UpdatedAt).Format("2006-01-02 15:04"))
+		}
+		if len(st.ActiveFiles) > 0 {
+			sb.WriteString("active_files:\n")
+			for _, f := range st.ActiveFiles {
+				fmt.Fprintf(&sb, "  - %s\n", f)
+			}
+		}
+		if len(st.ActiveSymbols) > 0 {
+			sb.WriteString("active_symbols:\n")
+			for _, s := range st.ActiveSymbols {
+				fmt.Fprintf(&sb, "  - %s\n", s)
+			}
+		}
+		if len(st.ActiveMemory) > 0 {
+			fmt.Fprintf(&sb, "active_memory_ids: %s\n", strings.Join(st.ActiveMemory, ", "))
+		}
+		sb.WriteString("Next: call cos_context with this topic/files (and optionally pass session_id to continue its working set).")
+		return textResult(sb.String()), nil, nil
+	}
+
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 15
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	chats, lerr := e.db.ListConversationStates(ctx, "web", limit)
+	if lerr != nil {
+		return errorResult(lerr.Error()), nil, nil
+	}
+	if len(chats) == 0 {
+		return textResult("No saved web AI extension chats found in .cos/index.db yet."), nil, nil
+	}
+	var sb strings.Builder
+	sb.WriteString("Saved web AI extension chats (newest first):\n")
+	for i, c := range chats {
+		when := ""
+		if c.UpdatedAt > 0 {
+			when = time.UnixMilli(c.UpdatedAt).Format("2006-01-02 15:04")
+		}
+		topic := strings.TrimSpace(c.Topic)
+		if topic == "" {
+			topic = "(untitled)"
+		}
+		fmt.Fprintf(&sb, "%d. [%s] %s (%s · %d files)\n   session_id: %s\n", i+1, c.Source, topic, when, len(c.ActiveFiles), c.ConversationID)
+	}
+	sb.WriteString("Ask the user which chat to load, then call cos_web_chats with that session_id.")
+	return textResult(sb.String()), nil, nil
 }
 
 // ----- cos_wiki -----

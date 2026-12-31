@@ -433,18 +433,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	rejected, _ := db.CountMemoryNotes(ctx, "rejected")
 	intents, _ := db.CountMemoryNotes(ctx, "commit_intent")
 	wikiDocs, _ := db.CountMemoryNotes(ctx, "wiki_doc")
+	sessions, _ := db.ListConversationStatesBySource(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"project":        filepath.Base(s.repoRoot),
-		"branch":         branch.Name,
-		"head_sha":       branch.HeadSHA,
-		"files":          files,
-		"symbols":        syms,
-		"edges":          edges,
-		"adrs":           adrs,
-		"rejected":       rejected,
-		"commit_intents": intents,
-		"wiki_docs":      wikiDocs,
-		"token_budget":   s.cosCfg.TokenBudget,
+		"project":         filepath.Base(s.repoRoot),
+		"branch":          branch.Name,
+		"head_sha":        branch.HeadSHA,
+		"files":           files,
+		"symbols":         syms,
+		"edges":           edges,
+		"adrs":            adrs,
+		"rejected":        rejected,
+		"commit_intents":  intents,
+		"wiki_docs":       wikiDocs,
+		"active_sessions": sessions,
+		"token_budget":    s.cosCfg.TokenBudget,
 	})
 }
 
@@ -483,6 +485,7 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := compiler.BuildContextWithOptions(ctx, db, s.repoRoot, branch.ID, query, budget, req.IncludeCode, compiler.BuildOptions{
 		SessionID: req.SessionID,
+		Source:    "bridge",
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

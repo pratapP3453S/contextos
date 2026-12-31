@@ -160,21 +160,23 @@ func HandleNativeRequest(ctx context.Context, req NativeRequest, version string)
 		rejected, _ := db.CountMemoryNotes(ctx, "rejected")
 		intents, _ := db.CountMemoryNotes(ctx, "commit_intent")
 		wikiDocs, _ := db.CountMemoryNotes(ctx, "wiki_doc")
+		sessions, _ := db.ListConversationStatesBySource(ctx)
 		return NativeResponse{
 			OK: true,
 			Data: map[string]any{
-				"project":        filepath.Base(absRepo),
-				"branch":         branch.Name,
-				"head_sha":       branch.HeadSHA,
-				"files":          files,
-				"symbols":        syms,
-				"edges":          edges,
-				"adrs":           adrs,
-				"rejected":       rejected,
-				"commit_intents": intents,
-				"wiki_docs":      wikiDocs,
-				"token_budget":   cosCfg.TokenBudget,
-				"mode":           "native",
+				"project":         filepath.Base(absRepo),
+				"branch":          branch.Name,
+				"head_sha":        branch.HeadSHA,
+				"files":           files,
+				"symbols":         syms,
+				"edges":           edges,
+				"adrs":            adrs,
+				"rejected":        rejected,
+				"commit_intents":  intents,
+				"wiki_docs":       wikiDocs,
+				"active_sessions": sessions,
+				"token_budget":    cosCfg.TokenBudget,
+				"mode":            "native",
 			},
 		}
 	case "context":
@@ -194,6 +196,7 @@ func HandleNativeRequest(ctx context.Context, req NativeRequest, version string)
 		}
 		res, err := compiler.BuildContextWithOptions(ctx, db, absRepo, branch.ID, query, budget, req.IncludeCode, compiler.BuildOptions{
 			SessionID: req.SessionID,
+			Source:    "bridge",
 		})
 		if err != nil {
 			return NativeResponse{OK: false, Error: err.Error()}

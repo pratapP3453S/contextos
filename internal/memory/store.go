@@ -214,6 +214,13 @@ func writeAtomic(path string, data []byte) error {
 		os.Remove(tmpName)
 		return err
 	}
+	// Flush contents to stable storage before atomic rename (WAL-grade durability
+	// against power loss mid-write).
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return err

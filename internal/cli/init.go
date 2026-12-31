@@ -66,13 +66,14 @@ func initRepo(ctx context.Context, repo string) error {
 // initSpinner displays a lightweight animated progress line on TTY terminals
 // (completely silent when output is piped or redirected in tests).
 type initSpinner struct {
-	mu      sync.Mutex
-	out     io.Writer
-	active  bool
-	label   string
-	started time.Time
-	done    chan struct{}
-	wg      sync.WaitGroup
+	mu         sync.Mutex
+	out        io.Writer
+	active     bool
+	label      string
+	totalStart time.Time
+	stepStart  time.Time
+	done       chan struct{}
+	wg         sync.WaitGroup
 }
 
 var initSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -81,12 +82,14 @@ func startInitSpinner(out io.Writer, label string) *initSpinner {
 	if out == nil {
 		out = os.Stdout
 	}
+	now := time.Now()
 	s := &initSpinner{
-		out:     out,
-		active:  out == os.Stdout && isTTY(),
-		label:   label,
-		started: time.Now(),
-		done:    make(chan struct{}),
+		out:        out,
+		active:     out == os.Stdout && isTTY(),
+		label:      label,
+		totalStart: now,
+		stepStart:  now,
+		done:       make(chan struct{}),
 	}
 	if !s.active {
 		return s
@@ -100,7 +103,7 @@ func startInitSpinner(out io.Writer, label string) *initSpinner {
 		for {
 			s.mu.Lock()
 			lbl := s.label
-			elapsed := time.Since(s.started).Seconds()
+			elapsed := time.Since(s.stepStart).Seconds()
 			fmt.Fprintf(s.out, "\r\x1b[K%s %s  %.1fs", initSpinnerFrames[i%len(initSpinnerFrames)], lbl, elapsed)
 			s.mu.Unlock()
 			i++
@@ -120,7 +123,7 @@ func (s *initSpinner) SetLabel(label string) {
 	}
 	s.mu.Lock()
 	s.label = label
-	s.started = time.Now()
+	s.stepStart = time.Now()
 	s.mu.Unlock()
 }
 
@@ -129,9 +132,24 @@ func (s *initSpinner) StepDone(msg string) {
 		return
 	}
 	s.mu.Lock()
-	elapsed := time.Since(s.started).Seconds()
-	fmt.Fprintf(s.out, "\r\x1b[K✓ %s (%.1fs)\n", msg, elapsed)
+	elapsed := time.Since(s.stepStart)
+	var label string
+	if elapsed < time.Second {
+		label = fmt.Sprintf("%dms", elapsed.Milliseconds())
+	} else {
+		label = fmt.Sprintf("%.1fs", elapsed.Seconds())
+	}
+	fmt.Fprintf(s.out, "\r\x1b[K✓ %s (%s)\n", msg, label)
 	s.mu.Unlock()
+}
+
+func (s *initSpinner) TotalElapsed() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return time.Since(s.totalStart)
 }
 
 func (s *initSpinner) Stop() {
@@ -166,6 +184,8 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 	defer sp.Stop()
 
 	cosDir := filepath.Join(repo, ".cos")
+	_, dbStatErr := os.Stat(filepath.Join(cosDir, "index.db"))
+	alreadyInit := dbStatErr == nil
 	for _, d := range []string{
 		filepath.Join(cosDir, "cache"),
 		filepath.Join(cosDir, "memory", "decisions"),
@@ -231,10 +251,15 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 	sp.SetLabel("Writing PM briefing (NOW.md)…")
 	_, _ = wiki.UpdateNow(ctx, db, repo)
 	sp.StepDone("PM briefing ready")
+	totalElapsed := sp.TotalElapsed()
 	sp.Stop()
 	_ = db.Close()
 
-	fmt.Fprintln(out, "Initialized .cos in", repo)
+	if alreadyInit {
+		fmt.Fprintf(out, "Re-synced existing .cos in %s (%.1fs) — config, memory & wiki preserved.\n", repo, totalElapsed.Seconds())
+	} else {
+		fmt.Fprintf(out, "Initialized .cos in %s (%.1fs)\n", repo, totalElapsed.Seconds())
+	}
 	fmt.Fprintln(out, stats.String())
 	fmt.Fprintln(out, "PM Briefing ready (.cos/wiki/NOW.md + index.md, 0 AI tokens). Optional AI summaries: 'cos wiki build'.")
 	if !opts.NoRules {

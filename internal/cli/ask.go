@@ -208,6 +208,7 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 		emit("search", "running", "Searching index", searchQuery, 0, 0)
 		compiled, err = compiler.BuildContextWithOptions(ctx, db, opts.Repo, branch.ID, searchQuery, cfg.TokenBudget, true, compiler.BuildOptions{
 			SessionID: opts.ConversationID,
+			Source:    "cli",
 		})
 		if err != nil {
 			emit("search", "error", "Search failed", err.Error(), 0, time.Since(packStart).Milliseconds())

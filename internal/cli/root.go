@@ -21,8 +21,15 @@ func resolveRepo() (string, error) {
 // NewRootCmd builds the root `cos` command.
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "cos",
-		Short:         "ContextOS — local memory and context tool for AI coding",
+		Use:   "cos",
+		Short: "ContextOS — local memory and context tool for AI coding",
+		Long: `ContextOS — local memory and context tool for AI coding.
+
+MCP Slash Prompts (in connected AI hosts like Claude Code, Cursor, Antigravity):
+  /cos_bootstrap    One-time paced LLM Wiki bootstrap
+  /cos_sync_wiki    Refresh only stale/changed module summaries
+  /cos_handoff      Save focus, next steps, blockers & key files to NOW.md
+  /cos_resume_web   List and resume a saved browser-extension web AI chat`,
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,

@@ -214,6 +214,7 @@ func ExtractKeywords(query string) []string {
 // BuildOptions controls optional per-chat working memory persistence.
 type BuildOptions struct {
 	SessionID string // optional CLI conversation_id, MCP session_id, or web chat ID
+	Source    string // optional source tag: cli | mcp | bridge (auto-refined from web: prefix)
 }
 
 // BuildContext compiles a small prompt for query under budget tokens.
@@ -698,6 +699,44 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	// Fixed PM Briefing (full wiki index, current state, top decisions) is packed
 	// first and pinned at the front of the prompt so code can never crowd it out.
 	briefingItems, briefingUsed := buildBriefing(repoRoot, budget)
+	// MVCC notice: only injected when a background sync is actively running or
+	// the indexed snapshot lags HEAD (zero extra tokens in steady state).
+	if st := db.GetBranchSyncStatus(ctx, branchID); st.IsSyncingOrBehind() {
+		branchName := db.GetBranchName(ctx, branchID)
+		if branchName == "" {
+			branchName = "current branch"
+		}
+		idxSHA := st.IndexedSHA
+		if len(idxSHA) > 10 {
+			idxSHA = idxSHA[:10]
+		}
+		if idxSHA == "" {
+			idxSHA = "initial"
+		}
+		headSHA := st.HeadSHA
+		if len(headSHA) > 10 {
+			headSHA = headSHA[:10]
+		}
+		reason := "snapshot behind HEAD"
+		if st.State == "syncing" && !st.Stale {
+			reason = "background sync in progress"
+		}
+		note := fmt.Sprintf("%s on %s (serving snapshot %s; HEAD is %s; usually ~2-5s — run 'cos sync' if still behind).", reason, branchName, idxSHA, headSHA)
+		nt := CountTokens(note).Tokens
+		briefingItems = append([]PackedItem{{
+			Candidate: ContextCandidate{
+				ItemKind:   "briefing",
+				DisplayRef: "Branch Snapshot Notice",
+				FullText:   note,
+				FullTokens: nt,
+				Priority:   210,
+			},
+			IncludeMode: "full",
+			Text:        note,
+			Tokens:      nt,
+		}}, briefingItems...)
+		briefingUsed += nt
+	}
 	restBudget := budget - briefingUsed
 	if restBudget < 0 {
 		restBudget = 0
@@ -742,6 +781,7 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 			}
 			_ = db.SaveConversationState(ctx, store.ConversationState{
 				ConversationID: sessionID,
+				Source:         opts.Source,
 				BranchID:       branchID,
 				Topic:          topic,
 				ActiveFiles:    nextFiles,

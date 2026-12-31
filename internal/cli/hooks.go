@@ -75,7 +75,9 @@ func cosHookSnippet(hookName string) string {
 		// Only re-sync on branch switches ($3 == 1), not single-file checkouts.
 		guard = "if [ \"${3:-1}\" != \"1\" ]; then exit 0; fi\n"
 	}
-	return fmt.Sprintf("%s\n%sif command -v cos >/dev/null 2>&1; then\n  cos sync >/dev/null 2>&1 || true\nfi\n%s\n", cosHookStart, guard, cosHookEnd)
+	// Run non-blocking in the background so git checkout/merge/commit return immediately.
+	// SQLite WAL + .cos/cache/sync.lock keep concurrent reads/writes consistent and crash-safe.
+	return fmt.Sprintf("%s\n%sif command -v cos >/dev/null 2>&1; then\n  (cos sync >/dev/null 2>&1 || true) &\nfi\n%s\n", cosHookStart, guard, cosHookEnd)
 }
 
 // InstallGitHooks idempotently adds a non-destructive ContextOS sync block to

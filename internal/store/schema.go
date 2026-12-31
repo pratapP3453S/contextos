@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS patches (
 -- Per-chat working memory (shared across CLI conversations, MCP sessions, and web bridge chats).
 CREATE TABLE IF NOT EXISTS conversation_state (
     conversation_id   TEXT PRIMARY KEY,
+    source            TEXT NOT NULL DEFAULT '',
     branch_id         TEXT REFERENCES branches(id) ON DELETE SET NULL,
     topic             TEXT NOT NULL DEFAULT '',
     active_files_json TEXT NOT NULL DEFAULT '[]',

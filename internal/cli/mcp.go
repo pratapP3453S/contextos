@@ -16,8 +16,19 @@ func newMcpCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run the ContextOS MCP server over stdio",
-		Long:  "Run the ContextOS Model Context Protocol server over stdio. Stdout carries JSON-RPC only; logs go to stderr.",
-		Args:  cobra.NoArgs,
+		Long: `Run the ContextOS Model Context Protocol server over stdio. Stdout carries JSON-RPC only; logs go to stderr.
+
+MCP Slash Prompts (exposed as / commands in supporting hosts):
+  /cos_bootstrap    One-time paced LLM Wiki bootstrap
+  /cos_sync_wiki    Refresh only stale/changed module summaries
+  /cos_handoff      Save focus, next steps, blockers & key files to NOW.md
+  /cos_resume_web   List and resume a saved browser-extension web AI chat
+
+MCP Tools (called automatically by the host AI):
+  cos_context, cos_blast_radius, cos_why, cos_search, cos_status,
+  cos_wiki, cos_save_wiki_summary, cos_save_wiki_page,
+  cos_save_decision, cos_verify_patch, cos_handoff, cos_web_chats`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Omit --repo when unset so global MCP configs auto-detect .cos/ per workspace.
 			repo := ""
@@ -74,8 +85,14 @@ func newMcpConfigCmd() *cobra.Command {
 				fmt.Printf("%s:\n  project: %s\n  global:  %s\n", display, projectPath, globalPath)
 			}
 			fmt.Println()
-			fmt.Println("Add this block to the config file (or run 'cos mcp install --target all'):")
+			fmt.Println("Add this block to your IDE / CLI's MCP config file (or run 'cos mcp install --target all'):")
 			fmt.Print(snippet)
+			fmt.Println()
+			fmt.Println("Verify after setup:")
+			fmt.Println("  1. Restart / reload your IDE or CLI (MCP loads only at session start).")
+			fmt.Println("  2. Open a folder containing .cos/ (global MCP stays passive outside .cos/ repos).")
+			fmt.Println("  3. Ask your AI: \"run cos_status\" — if it responds with branch & file counts, MCP is active.")
+			fmt.Println("  4. Using another CLI (e.g. agy CLI)? Paste the JSON above into that CLI's own MCP config file.")
 			return nil
 		},
 	}
@@ -124,7 +141,12 @@ func runMcpInstall(repo, target string, global bool, out interface{ Write([]byte
 		}
 		fmt.Fprintf(out, "Updated %s (%s)\n", rel, name)
 	}
-	fmt.Fprintln(out, "Restart or reload your IDE / CLI to load the ContextOS MCP server.")
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Next steps (important):")
+	fmt.Fprintln(out, "  1. Restart / reload your IDE or CLI so it connects to the ContextOS MCP server.")
+	fmt.Fprintln(out, "  2. Open a project folder that contains .cos/ (run 'cos init' if needed — global MCP stays passive elsewhere).")
+	fmt.Fprintln(out, "  3. Confirm it is active by asking your AI: \"run cos_status\".")
+	fmt.Fprintln(out, "  4. Not seeing cos tools in another CLI (e.g. agy CLI)? Run 'cos mcp config' and paste the JSON into that CLI's own MCP config file.")
 	if wiki.NeedsBootstrap(repo) {
 		fmt.Fprintln(out, "Tip: on first MCP connect, your editor AI can bootstrap .cos/wiki/ (architecture.md, conventions.md & core summaries) via cos_save_wiki_page.")
 	}
