@@ -66,8 +66,11 @@ func TestWebChatsToolAndPrompt(t *testing.T) {
 		t.Fatalf("unexpected cos-web prompt:\n%s", pw)
 	}
 	pc := getPromptText(t, session, "cos")
-	if !strings.Contains(pc, "ContextOS status on branch") || !strings.Contains(pc, "cos_context") {
+	if !strings.Contains(pc, "ContextOS status on branch") || !strings.Contains(pc, "cos_context") || !strings.Contains(pc, "silently") {
 		t.Fatalf("unexpected cos prompt:\n%s", pc)
+	}
+	if init := session.InitializeResult(); init == nil || !strings.Contains(init.Instructions, "Treat .cos/ like .git/") {
+		t.Fatalf("Instructions missing silent .cos rule: %+v", init)
 	}
 
 	refs := moduleRefs([]wiki.ModuleKnowledge{

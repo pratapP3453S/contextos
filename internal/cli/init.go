@@ -195,6 +195,7 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 			return err
 		}
 	}
+	_ = hideCosDir(cosDir)
 	if err := config.WriteDefault(filepath.Join(cosDir, "config.toml")); err != nil {
 		return err
 	}
