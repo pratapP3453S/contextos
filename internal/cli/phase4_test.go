@@ -32,7 +32,7 @@ func TestPhase4AskDryRunAndMock(t *testing.T) {
 	if dry.UsedTokens > dry.Budget {
 		t.Fatalf("used %d > budget %d", dry.UsedTokens, dry.Budget)
 	}
-	if !strings.Contains(out.String(), "Context:") || !strings.Contains(out.String(), "saved") {
+	if !strings.Contains(out.String(), "Context:") || !strings.Contains(out.String(), "budget") {
 		t.Fatalf("stats line missing: %s", out.String())
 	}
 

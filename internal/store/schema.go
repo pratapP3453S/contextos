@@ -211,7 +211,6 @@ CREATE INDEX IF NOT EXISTS idx_memory_target_path     ON memory_notes(target_pat
 CREATE INDEX IF NOT EXISTS idx_memory_commit          ON memory_notes(commit_sha);
 CREATE INDEX IF NOT EXISTS idx_convs_updated          ON conversations(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_convs_parent           ON conversations(parent_conv_id);
-CREATE INDEX IF NOT EXISTS idx_convs_parent_msg       ON conversations(parent_message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_seq      ON messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_ctx_message            ON message_context_items(message_id);
 CREATE INDEX IF NOT EXISTS idx_tools_message          ON tool_calls(message_id, seq);

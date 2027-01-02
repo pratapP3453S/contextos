@@ -90,6 +90,7 @@ func (e *engine) promptCos(ctx context.Context, req *mcp.GetPromptRequest) (*mcp
 		sb.WriteString("- Already up to date (0 write tokens needed).\n")
 	}
 	sb.WriteString("For any coding question/task, call `cos_context` first, use `cos_blast_radius` before editing shared code, and call `cos_handoff` when finishing a task or stopping on a blocker.\n")
+	sb.WriteString("When the user pastes an error/stack trace, run `cos debug \"<error>\"` (0 tokens) first and reason from its output. When asked to review changes or check before pushing, run `cos review` (0 tokens) first and reason from its output. Skip both for normal feature tasks.\n")
 	sb.WriteString("Do all `.cos/` updates silently (like `.git/`): do NOT mention updated `.cos/` files or ask the user to review `.cos/*.md` in your reply. Only mention user-facing announcements (e.g. `update_available` -> `cos update` or a sync blocker).")
 	return singlePromptResult("ContextOS", sb.String()), nil
 }

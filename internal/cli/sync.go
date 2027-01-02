@@ -91,6 +91,7 @@ func runSync(ctx context.Context, repo string, watch bool) error {
 		ctx = context.Background()
 	}
 	cosDir := filepath.Join(repo, ".cos")
+	_ = hideCosDir(cosDir)
 	releaseLock, gotLock, lockAge := acquireSyncLock(cosDir)
 	if !gotLock && !watch {
 		secs := int(lockAge.Seconds())

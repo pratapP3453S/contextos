@@ -18,7 +18,8 @@ type Target struct {
 
 // Targets are the supported MCP hosts in stable order.
 var Targets = []Target{
-	{Name: "antigravity", ProjectRel: ".agents/mcp_config.json", GlobalRels: []string{".gemini/antigravity/mcp_config.json"}, DisplayName: "Antigravity"},
+	{Name: "antigravity", ProjectRel: ".agents/mcp_config.json", GlobalRels: []string{".gemini/antigravity/mcp_config.json"}, DisplayName: "Antigravity Desktop"},
+	{Name: "agy", ProjectRel: ".agents/mcp_config.json", GlobalRels: []string{".gemini/antigravity-cli/mcp_config.json"}, DisplayName: "Antigravity CLI (agy)"},
 	{Name: "claude", ProjectRel: ".mcp.json", GlobalRels: []string{".claude.json"}, DisplayName: "Claude Code"},
 	{Name: "cursor", ProjectRel: ".cursor/mcp.json", GlobalRels: []string{".cursor/mcp.json"}, DisplayName: "Cursor"},
 }
@@ -39,7 +40,7 @@ func findTarget(name string) (Target, error) {
 			return t, nil
 		}
 	}
-	return Target{}, fmt.Errorf("unknown target %q (valid: antigravity, claude, cursor, all)", name)
+	return Target{}, fmt.Errorf("unknown target %q (valid: antigravity, agy, claude, cursor, all)", name)
 }
 
 // ResolveTargetPath returns the config file path for target.

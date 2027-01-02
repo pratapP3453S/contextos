@@ -98,7 +98,7 @@ func newMcpConfigCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&target, "target", "all", "target host: all|antigravity|claude|cursor")
+	cmd.Flags().StringVar(&target, "target", "all", "target host: all|antigravity|agy|claude|cursor")
 	return cmd
 }
 
@@ -117,7 +117,7 @@ func newMcpInstallCmd() *cobra.Command {
 			return runMcpInstall(repo, target, global, os.Stdout)
 		},
 	}
-	cmd.Flags().StringVar(&target, "target", "all", "target host: antigravity|claude|cursor|all")
+	cmd.Flags().StringVar(&target, "target", "all", "target host: antigravity|agy|claude|cursor|all")
 	cmd.Flags().BoolVar(&global, "global", false, "write the user-level config instead of the project config")
 	return cmd
 }
@@ -148,7 +148,7 @@ func runMcpInstall(repo, target string, global bool, out interface{ Write([]byte
 	fmt.Fprintln(out, "  1. Restart / reload your IDE or CLI so it connects to the ContextOS MCP server.")
 	fmt.Fprintln(out, "  2. Open a project folder that contains .cos/ (run 'cos init' if needed — global MCP stays passive elsewhere).")
 	fmt.Fprintln(out, "  3. Confirm it is active by asking your AI: \"run cos_status\".")
-	fmt.Fprintln(out, "  4. Not seeing cos tools in another CLI (e.g. agy CLI)? Run 'cos mcp config' and paste the JSON into that CLI's own MCP config file.")
+	fmt.Fprintln(out, "  4. Want /cos and /cos-web slash commands everywhere? Run 'cos skill install --global'.")
 	if wiki.NeedsBootstrap(repo) {
 		fmt.Fprintln(out, "Tip: on first MCP connect, your editor AI can bootstrap .cos/wiki/ (architecture.md, conventions.md & core summaries) via cos_save_wiki_page.")
 	}

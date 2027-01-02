@@ -32,6 +32,7 @@ func migrateConversations(db *sql.DB) error {
 	}
 	// index
 	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_convs_parent ON conversations(parent_conv_id, parent_message_id)")
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_convs_parent_msg ON conversations(parent_message_id)")
 	_ = cols
 	return migrateConversationState(db)
 }

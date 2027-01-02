@@ -51,6 +51,7 @@ func doctorRepo(ctx context.Context, repo string, out io.Writer) error {
 	}
 
 	cosDir := filepath.Join(repo, ".cos")
+	_ = hideCosDir(cosDir)
 	cfgPath := filepath.Join(cosDir, "config.toml")
 	cfg := config.Default()
 	if _, err := os.Stat(cfgPath); err == nil {
