@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -153,7 +154,42 @@ func RunSelfUpdate(ctx context.Context, current string) (string, error) {
 	if err := replaceBinaryInPlace(newBinPath, exePath); err != nil {
 		return "", fmt.Errorf("replace %s: %w", exePath, err)
 	}
-	return fmt.Sprintf("Updated ContextOS %s → %s (%s). Restart cos to use the new version.", current, tag, exePath), nil
+	skillNote := refreshInstalledSkills(ctx, exePath)
+	msg := fmt.Sprintf("Updated ContextOS %s → %s (%s). Restart cos / your IDE to use the new version.", current, tag, exePath)
+	if skillNote != "" {
+		msg += "\n" + skillNote
+	}
+	return msg, nil
+}
+
+// refreshInstalledSkills runs the newly installed binary's skill installer ONLY
+// when at least one detected AI tool folder already has a ContextOS skill.
+func refreshInstalledSkills(ctx context.Context, exePath string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	hasAny := false
+	for _, t := range detectedSkillTargets(home) {
+		for _, name := range []string{"cos", "cos-web", "cos-orchestrator"} {
+			if _, serr := os.Stat(filepath.Join(t.dir, name, "SKILL.md")); serr == nil {
+				hasAny = true
+				break
+			}
+		}
+		if hasAny {
+			break
+		}
+	}
+	if !hasAny {
+		return ""
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(runCtx, exePath, "skill", "install", "--global").Run(); err != nil {
+		return "Tip: run 'cos skill install --global' to refresh your slash-command skills."
+	}
+	return "Refreshed installed ContextOS slash-command skills (/cos, /cos-web, /cos-orchestrator)."
 }
 
 func downloadFile(ctx context.Context, url, dest string) error {
