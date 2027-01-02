@@ -54,8 +54,8 @@ func TestInstallEmptyDirCreatesConfigs(t *testing.T) {
 		}
 	}
 	installed := DetectInstalled(repo)
-	if len(installed) != 3 {
-		t.Fatalf("DetectInstalled = %v, want 3", installed)
+	if len(installed) != len(Targets) {
+		t.Fatalf("DetectInstalled = %v, want %d", installed, len(Targets))
 	}
 }
 

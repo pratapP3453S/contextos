@@ -741,6 +741,41 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 	if restBudget < 0 {
 		restBudget = 0
 	}
+	// Cross-agent shared memory: compact (<=4 lines, <=120 tok), same-branch,
+	// fresh (<48h), and only injected when overlapping current anchor files.
+	if len(candidates) > 0 && restBudget > 0 {
+		var anchorPaths []string
+		seenAP := map[string]bool{}
+		for _, c := range candidates {
+			if c.FileID == 0 {
+				continue
+			}
+			if f, ok := cg.FilesByID[c.FileID]; ok && f.Path != "" && !seenAP[f.Path] {
+				seenAP[f.Path] = true
+				anchorPaths = append(anchorPaths, f.Path)
+			}
+		}
+		if shared := buildCrossAgentMemory(ctx, db, branchID, sessionID, anchorPaths, budget); shared != "" {
+			stTok := CountTokens(shared).Tokens
+			briefingItems = append(briefingItems, PackedItem{
+				Candidate: ContextCandidate{
+					ItemKind:   "briefing",
+					DisplayRef: "Recent Across Agents",
+					FullText:   shared,
+					FullTokens: stTok,
+					Priority:   195,
+				},
+				IncludeMode: "full",
+				Text:        shared,
+				Tokens:      stTok,
+			})
+			briefingUsed += stTok
+			restBudget = budget - briefingUsed
+			if restBudget < 0 {
+				restBudget = 0
+			}
+		}
+	}
 	rp, rused := packContractFirst(candidates, restBudget, symKindByID, cg)
 	packed := make([]PackedItem, 0, len(briefingItems)+len(rp))
 	packed = append(packed, briefingItems...)

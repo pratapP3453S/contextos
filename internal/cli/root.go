@@ -62,6 +62,7 @@ MCP Slash Prompts (in connected AI hosts like Claude Code, Cursor, Antigravity):
 	root.AddCommand(newReviewCmd())
 	root.AddCommand(newAskCmd())
 	root.AddCommand(newHistoryCmd())
+	root.AddCommand(newWebChatsCmd())
 	root.AddCommand(newCommitCmd())
 	root.AddCommand(newPushCmd())
 	root.AddCommand(newWhyCmd())
@@ -74,10 +75,13 @@ MCP Slash Prompts (in connected AI hosts like Claude Code, Cursor, Antigravity):
 	root.AddCommand(newNativeHostCmd())
 	root.AddCommand(newProvidersCmd())
 	root.AddCommand(newGraphCmd())
+	root.AddCommand(newViewCmd())
 	root.AddCommand(newOrchestrateCmd())
 	root.AddCommand(newWikiCmd())
 	root.AddCommand(newHooksCmd())
 	root.AddCommand(newUpdateCmd())
+	root.AddCommand(newUninstallCmd())
+	root.AddCommand(newResetCmd())
 	return root
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/git"
 	"github.com/pratapP3453S/contextos/internal/graph"
+	"github.com/pratapP3453S/contextos/internal/memory"
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/verify"
 )
@@ -234,6 +235,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/why", s.requireAuth(s.handleWhy))
 	mux.HandleFunc("POST /v1/search", s.requireAuth(s.handleSearch))
 	mux.HandleFunc("POST /v1/verify", s.requireAuth(s.handleVerify))
+	mux.HandleFunc("GET /v1/web-chats", s.requireAuth(s.handleWebChats))
+	mux.HandleFunc("POST /v1/handoff", s.requireAuth(s.handleHandoff))
 	return s.securityMiddleware(mux)
 }
 
@@ -434,20 +437,87 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	intents, _ := db.CountMemoryNotes(ctx, "commit_intent")
 	wikiDocs, _ := db.CountMemoryNotes(ctx, "wiki_doc")
 	sessions, _ := db.ListConversationStatesBySource(ctx)
+	ws, _ := db.GetWeeklyTokenSavings(ctx, 0)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"project":         filepath.Base(s.repoRoot),
-		"branch":          branch.Name,
-		"head_sha":        branch.HeadSHA,
-		"files":           files,
-		"symbols":         syms,
-		"edges":           edges,
-		"adrs":            adrs,
-		"rejected":        rejected,
-		"commit_intents":  intents,
-		"wiki_docs":       wikiDocs,
-		"active_sessions": sessions,
-		"token_budget":    s.cosCfg.TokenBudget,
+		"project":             filepath.Base(s.repoRoot),
+		"branch":              branch.Name,
+		"head_sha":            branch.HeadSHA,
+		"files":               files,
+		"symbols":             syms,
+		"edges":               edges,
+		"adrs":                adrs,
+		"rejected":            rejected,
+		"commit_intents":      intents,
+		"wiki_docs":           wikiDocs,
+		"active_sessions":     sessions,
+		"token_budget":        s.cosCfg.TokenBudget,
+		"weekly_tokens_saved": ws.SavedTokens,
+		"weekly_savings_pct":  ws.SavedPct,
+		"weekly_queries":      ws.Queries,
 	})
+}
+
+func (s *Server) handleWebChats(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	db, _, _, err := s.openReady(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if sid := strings.TrimSpace(r.URL.Query().Get("session_id")); sid != "" {
+		st, ok, gerr := db.GetConversationState(ctx, sid)
+		if gerr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": gerr.Error()})
+			return
+		}
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "web chat not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
+	chats, err := db.ListConversationStates(ctx, "web", 30)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"chats": chats})
+}
+
+func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Focus    string   `json:"focus"`
+		Next     string   `json:"next"`
+		Blockers string   `json:"blockers"`
+		Summary  string   `json:"summary"`
+		Files    []string `json:"files"`
+		Clear    bool     `json:"clear"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+		return
+	}
+	if req.Clear {
+		if err := memory.ClearHandoff(s.cosDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"cleared": true})
+		return
+	}
+	h := memory.Handoff{
+		Focus:    strings.TrimSpace(req.Focus),
+		Next:     strings.TrimSpace(req.Next),
+		Blockers: strings.TrimSpace(req.Blockers),
+		Summary:  strings.TrimSpace(req.Summary),
+		Files:    req.Files,
+	}
+	if err := memory.SaveHandoff(s.cosDir, h); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true})
 }
 
 type contextReq struct {
@@ -491,6 +561,7 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	_ = s.db.RecordTokenSavings(r.Context(), "bridge", res.UsedTokens, res.BaselineTokens)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"prompt":          res.Prompt,
 		"used_tokens":     res.UsedTokens,

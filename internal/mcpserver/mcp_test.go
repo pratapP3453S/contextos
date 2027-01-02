@@ -140,17 +140,17 @@ func TestMCPServerInitializeAndListTools(t *testing.T) {
 	wantNames := map[string]bool{
 		"cos_context": false, "cos_blast_radius": false, "cos_why": false,
 		"cos_search": false, "cos_verify_patch": false, "cos_save_decision": false,
-		"cos_status": false, "cos_wiki": false, "cos_save_wiki_summary": false,
+		"cos_status": false, "cos_web_chats": false, "cos_wiki": false, "cos_save_wiki_summary": false,
 		"cos_save_wiki_page": false, "cos_handoff": false,
 	}
 	wantReadOnly := map[string]bool{
 		"cos_context": true, "cos_blast_radius": true, "cos_why": true,
 		"cos_search": true, "cos_verify_patch": true, "cos_save_decision": false,
-		"cos_status": true, "cos_wiki": true, "cos_save_wiki_summary": false,
+		"cos_status": true, "cos_web_chats": true, "cos_wiki": true, "cos_save_wiki_summary": false,
 		"cos_save_wiki_page": false, "cos_handoff": false,
 	}
-	if len(lt.Tools) != 11 {
-		t.Fatalf("got %d tools, want 11", len(lt.Tools))
+	if len(lt.Tools) != len(wantNames) {
+		t.Fatalf("got %d tools, want %d", len(lt.Tools), len(wantNames))
 	}
 	for _, tool := range lt.Tools {
 		_, ok := wantNames[tool.Name]

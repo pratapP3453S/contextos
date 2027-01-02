@@ -269,6 +269,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 	result.BaselineTokens = compiled.BaselineTokens
 	result.TouchedFiles = compiled.TouchedFiles
 	result.SavedPercent = compiled.SavedPercent
+	if !opts.DryRun {
+		_ = db.RecordTokenSavings(ctx, "cli", compiled.UsedTokens, compiled.BaselineTokens)
+	}
 	result.ContextItems = len(compiled.Packed)
 	result.ContextPill = fmt.Sprintf("context: %d items · %s", len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent))
 
@@ -373,6 +376,9 @@ func RunAsk(ctx context.Context, opts AskOptions) (AskResult, error) {
 				result.BaselineTokens = compiled.BaselineTokens
 				result.TouchedFiles = compiled.TouchedFiles
 				result.SavedPercent = compiled.SavedPercent
+	if !opts.DryRun {
+		_ = db.RecordTokenSavings(ctx, "cli", compiled.UsedTokens, compiled.BaselineTokens)
+	}
 				result.ContextItems = len(compiled.Packed)
 				result.ContextPill = fmt.Sprintf("context: %d items · %s · sharpened", len(compiled.Packed), compiler.FormatSavings(compiled.UsedTokens, compiled.BaselineTokens, compiled.TouchedFiles, compiled.SavedPercent))
 				emit("enhance", "done", "Sharpened query", strings.Join(eq.Targets, ", "), 0, time.Since(enhStart).Milliseconds())

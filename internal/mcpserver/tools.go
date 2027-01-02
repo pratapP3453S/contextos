@@ -263,6 +263,7 @@ func (e *engine) toolContext(ctx context.Context, req *mcp.CallToolRequest, in c
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "used_tokens: %d\n", built.UsedTokens)
 	fmt.Fprintf(&sb, "budget: %d\n", built.Budget)
+	_ = e.db.RecordTokenSavings(ctx, "mcp", built.UsedTokens, built.BaselineTokens)
 	fmt.Fprintf(&sb, "baseline_tokens: %d\n", built.BaselineTokens)
 	fmt.Fprintf(&sb, "touched_files: %d\n", built.TouchedFiles)
 	fmt.Fprintf(&sb, "saved_pct: %.1f\n", built.SavedPercent)
@@ -765,6 +766,11 @@ func (e *engine) toolStatus(ctx context.Context, req *mcp.CallToolRequest, in st
 		fmt.Fprintf(&sb, "wiki_stale_modules: next %s (update slowly via cos_save_wiki_summary)\n", strings.Join(moduleNames(stale), ", "))
 	} else {
 		fmt.Fprintf(&sb, "wiki_stale_modules: 0 (up to date)\n")
+	}
+	if ws, werr := e.db.GetWeeklyTokenSavings(ctx, 0); werr == nil && ws.SavedTokens > 0 {
+		fmt.Fprintf(&sb, "weekly_tokens_saved: %d (%.0f%% across %d queries, last 7d)\n", ws.SavedTokens, ws.SavedPct, ws.Queries)
+	} else {
+		fmt.Fprintf(&sb, "weekly_tokens_saved: 0\n")
 	}
 	if latest := cachedUpdateAvailable(ctx, ServerVersion); latest != "" {
 		fmt.Fprintf(&sb, "update_available: %s (current v%s) — run 'cos update'\n", latest, ServerVersion)

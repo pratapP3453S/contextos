@@ -16,6 +16,7 @@ import (
 	"github.com/pratapP3453S/contextos/internal/parser"
 	"github.com/pratapP3453S/contextos/internal/store"
 	"github.com/pratapP3453S/contextos/internal/ui"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 	"github.com/spf13/cobra"
 )
 
@@ -30,14 +31,22 @@ type StatusInfo struct {
 	Edges             int      `json:"edges"`
 	Frameworks        []string `json:"frameworks"`
 	ADRs              int      `json:"adrs"`
+	AvoidLessons      int      `json:"avoid_lessons"`
 	CommitIntents     int      `json:"commit_intents"`
 	Conversations     int      `json:"conversations"`
+	SyncStatus        string   `json:"sync_status"`
+	WikiStale         int      `json:"wiki_stale"`
 	Provider          string   `json:"provider"`
 	Model             string   `json:"model"`
 	APIKeyStatus      string   `json:"api_key_status"`
 	TokenBudget       int      `json:"token_budget"`
+	WeeklyTokensSaved int      `json:"weekly_tokens_saved"`
+	WeeklySavingsPct  float64  `json:"weekly_savings_pct"`
+	WeeklyQueries     int      `json:"weekly_queries"`
 	MCPConfigs        []string `json:"mcp_configs"`
+	Skills            []string `json:"skills"`
 	RuleFiles         []string `json:"rule_files"`
+	Version           string   `json:"version"`
 }
 
 func newStatusCmd() *cobra.Command {
@@ -84,9 +93,23 @@ func RunStatus(ctx context.Context, repo string, jsonOut bool, out io.Writer) (S
 	info.Symbols, _ = db.CountSymbols(ctx, branch.ID)
 	info.Edges, _ = db.CountEdges(ctx, branch.ID)
 	info.ADRs, _ = db.CountMemoryNotes(ctx, "adr")
+	info.AvoidLessons, _ = db.CountMemoryNotes(ctx, "rejected")
 	info.CommitIntents, _ = db.CountMemoryNotes(ctx, "commit_intent")
 	convs, _ := db.ListConversations(ctx, 10000)
 	info.Conversations = len(convs)
+	info.Version = Version
+	st := db.GetBranchSyncStatus(ctx, branch.ID)
+	if st.IsSyncingOrBehind() {
+		info.SyncStatus = "syncing / behind HEAD"
+	} else {
+		info.SyncStatus = "up to date"
+	}
+	info.WikiStale = len(wiki.StaleModules(repo, 0))
+	if ws, err := db.GetWeeklyTokenSavings(ctx, 0); err == nil {
+		info.WeeklyTokensSaved = ws.SavedTokens
+		info.WeeklySavingsPct = ws.SavedPct
+		info.WeeklyQueries = ws.Queries
+	}
 
 	info.Frameworks = parser.DetectFrameworks(repo)
 	if info.Frameworks == nil {
@@ -140,6 +163,10 @@ func RunStatus(ctx context.Context, repo string, jsonOut bool, out io.Writer) (S
 	if info.MCPConfigs == nil {
 		info.MCPConfigs = []string{}
 	}
+	info.Skills = detectInstalledSkills()
+	if info.Skills == nil {
+		info.Skills = []string{}
+	}
 	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
 		if _, err := os.Stat(filepath.Join(repo, name)); err == nil {
 			info.RuleFiles = append(info.RuleFiles, name)
@@ -168,16 +195,33 @@ func RunStatus(ctx context.Context, repo string, jsonOut bool, out io.Writer) (S
 	if len(info.Frameworks) > 0 {
 		fw = strings.Join(info.Frameworks, ", ")
 	}
+	wikiLabel := "current"
+	if info.WikiStale > 0 {
+		wikiLabel = fmt.Sprintf("%d stale module(s)", info.WikiStale)
+	}
+	skillsLabel := "none (run 'cos skill install --global')"
+	if len(info.Skills) > 0 {
+		skillsLabel = strings.Join(info.Skills, ", ")
+	}
+	savingsLabel := "no packed queries logged yet (last 7d)"
+	if info.WeeklyTokensSaved > 0 {
+		savingsLabel = fmt.Sprintf("~%d tokens saved (%.0f%% across %d queries, last 7d)", info.WeeklyTokensSaved, info.WeeklySavingsPct, info.WeeklyQueries)
+	}
 	rows := [][]string{
+		{"Version", info.Version},
 		{"Branch / HEAD", info.Branch + " / " + shortSHA(info.HeadSHA)},
+		{"Sync", info.SyncStatus},
 		{"Dirty files", fmt.Sprintf("%d", info.DirtyFiles)},
 		{"Indexed", fmt.Sprintf("files=%d symbols=%d edges=%d", info.Files, info.Symbols, info.Edges)},
+		{"Wiki", wikiLabel},
 		{"Frameworks", fw},
-		{"Memory", fmt.Sprintf("adrs=%d commit_intents=%d", info.ADRs, info.CommitIntents)},
+		{"Memory", fmt.Sprintf("adrs=%d avoid=%d commit_intents=%d", info.ADRs, info.AvoidLessons, info.CommitIntents)},
 		{"Conversations", fmt.Sprintf("%d", info.Conversations)},
+		{"Savings", savingsLabel},
 		{"AI", fmt.Sprintf("%s / %s · key %s", info.Provider, info.Model, ui.RenderBadge(strings.ToUpper(info.APIKeyStatus)))},
 		{"Token budget", fmt.Sprintf("%d", info.TokenBudget)},
 		{"MCP configs", func() string { if len(info.MCPConfigs) == 0 { return "none" }; return strings.Join(info.MCPConfigs, ", ") }()},
+		{"Skills", skillsLabel},
 		{"Rule files", func() string { if len(info.RuleFiles) == 0 { return "none" }; return strings.Join(info.RuleFiles, ", ") }()},
 	}
 	fmt.Fprintln(out, ui.RenderTable([]string{"Field", "Value"}, rows, 80))
@@ -216,4 +260,22 @@ func summarizeLanguages(ctx context.Context, db *store.DB, branchID string) stri
 		names = names[:4]
 	}
 	return strings.Join(names, ", ")
+}
+
+func detectInstalledSkills() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, k := range knownSkillRoots {
+		cosPath := filepath.Join(home, k.root, "skills", "cos", "SKILL.md")
+		webPath := filepath.Join(home, k.root, "skills", "cos-web", "SKILL.md")
+		if _, err1 := os.Stat(cosPath); err1 == nil {
+			if _, err2 := os.Stat(webPath); err2 == nil {
+				out = append(out, k.label)
+			}
+		}
+	}
+	return out
 }

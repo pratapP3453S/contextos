@@ -169,6 +169,47 @@ func InstallConfig(target, repoRoot string, global bool) (string, error) {
 	return path, nil
 }
 
+// RemoveConfig safely removes only the mcpServers.cos entry from target's
+// config file, preserving all other keys and servers. Returns (path, changed, err).
+func RemoveConfig(target, repoRoot string, global bool) (string, bool, error) {
+	path, err := ResolveTargetPath(target, repoRoot, global)
+	if err != nil {
+		return "", false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return path, false, nil
+		}
+		return path, false, err
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return path, false, nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return path, false, fmt.Errorf("invalid JSON in %s (not modified): %w", path, err)
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		return path, false, nil
+	}
+	if _, exists := servers["cos"]; !exists {
+		return path, false, nil
+	}
+	delete(servers, "cos")
+	root["mcpServers"] = servers
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return path, false, err
+	}
+	out = append(out, '\n')
+	if err := writeFileAtomic(path, out); err != nil {
+		return path, false, err
+	}
+	return path, true, nil
+}
+
 // configHasCos reports whether path is valid JSON with an mcpServers.cos entry.
 func configHasCos(path string) bool {
 	raw, err := os.ReadFile(path)
