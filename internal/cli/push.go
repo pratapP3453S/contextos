@@ -31,7 +31,7 @@ func newPushCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&opts.Message, "message", "m", "", "commit message when auto-committing")
 	cmd.Flags().StringVar(&opts.Intent, "intent", "", "why note when auto-committing")
-	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "confirm without prompting")
+	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "confirm without prompting")
 	cmd.Flags().BoolVar(&opts.NoAI, "no-ai", false, "never call AI to draft message/intent")
 	return cmd
 }

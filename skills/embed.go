@@ -11,3 +11,8 @@ var CosSkill []byte
 //
 //go:embed cos-web/SKILL.md
 var CosWebSkill []byte
+
+// CosOrchestratorSkill is the embedded /cos-orchestrator SKILL.md instruction file.
+//
+//go:embed cos-orchestrator/SKILL.md
+var CosOrchestratorSkill []byte

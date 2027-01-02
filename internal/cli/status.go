@@ -39,8 +39,10 @@ type StatusInfo struct {
 	Provider          string   `json:"provider"`
 	Model             string   `json:"model"`
 	APIKeyStatus      string   `json:"api_key_status"`
-	TokenBudget       int      `json:"token_budget"`
-	WeeklyTokensSaved int      `json:"weekly_tokens_saved"`
+	TokenBudget        int      `json:"token_budget"`
+	OrchestratorMode   string   `json:"orchestrator_mode"`
+	OrchestratorEffort string   `json:"orchestrator_effort"`
+	WeeklyTokensSaved  int      `json:"weekly_tokens_saved"`
 	WeeklySavingsPct  float64  `json:"weekly_savings_pct"`
 	WeeklyQueries     int      `json:"weekly_queries"`
 	MCPConfigs        []string `json:"mcp_configs"`
@@ -123,6 +125,8 @@ func RunStatus(ctx context.Context, repo string, jsonOut bool, out io.Writer) (S
 	info.Provider = cfg.Provider
 	info.Model = cfg.Model
 	info.TokenBudget = cfg.TokenBudget
+	info.OrchestratorMode = cfg.OrchestratorMode
+	info.OrchestratorEffort = cfg.OrchestratorEffort
 	envVar := apiKeyEnvForProvider(cfg.Provider)
 	info.APIKeyStatus = "missing"
 	if envVar == "" {
@@ -219,6 +223,7 @@ func RunStatus(ctx context.Context, repo string, jsonOut bool, out io.Writer) (S
 		{"Conversations", fmt.Sprintf("%d", info.Conversations)},
 		{"Savings", savingsLabel},
 		{"AI", fmt.Sprintf("%s / %s · key %s", info.Provider, info.Model, ui.RenderBadge(strings.ToUpper(info.APIKeyStatus)))},
+		{"Orchestrator", fmt.Sprintf("mode=%s · effort=%s", info.OrchestratorMode, info.OrchestratorEffort)},
 		{"Token budget", fmt.Sprintf("%d", info.TokenBudget)},
 		{"MCP configs", func() string { if len(info.MCPConfigs) == 0 { return "none" }; return strings.Join(info.MCPConfigs, ", ") }()},
 		{"Skills", skillsLabel},

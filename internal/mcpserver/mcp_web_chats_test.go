@@ -69,6 +69,10 @@ func TestWebChatsToolAndPrompt(t *testing.T) {
 	if !strings.Contains(pc, "ContextOS status on branch") || !strings.Contains(pc, "cos_context") || !strings.Contains(pc, "silently") {
 		t.Fatalf("unexpected cos prompt:\n%s", pc)
 	}
+	po := getPromptText(t, session, "cos-orchestrator")
+	if !strings.Contains(po, "orchestrator mode=") || !strings.Contains(po, "Effort AUTO") {
+		t.Fatalf("unexpected cos-orchestrator prompt:\n%s", po)
+	}
 	if init := session.InitializeResult(); init == nil || !strings.Contains(init.Instructions, "Treat .cos/ like .git/") {
 		t.Fatalf("Instructions missing silent .cos rule: %+v", init)
 	}

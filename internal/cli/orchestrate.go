@@ -19,6 +19,7 @@ import (
 func newOrchestrateCmd() *cobra.Command {
 	var role string
 	var mode string
+	var effort string
 	var compare bool
 	cmd := &cobra.Command{
 		Use:   "orchestrate <query>",
@@ -30,14 +31,89 @@ func newOrchestrateCmd() *cobra.Command {
 			if err != nil {
 				repo = "."
 			}
-			return runOrchestrate(cmd.Context(), repo, query, role, mode, compare, os.Stdout)
+			cfg, _ := config.Load(filepath.Join(repo, ".cos"))
+			if !cmd.Flags().Changed("mode") && cfg.OrchestratorMode != "" {
+				mode = cfg.OrchestratorMode
+			}
+			if !cmd.Flags().Changed("effort") && cfg.OrchestratorEffort != "" {
+				effort = cfg.OrchestratorEffort
+			}
+			effRole := role
+			effMode := mode
+			if strings.EqualFold(mode, "off") {
+				effMode = "single"
+				if effRole == "" {
+					effRole = "default"
+				}
+			} else if strings.EqualFold(mode, "manual") {
+				effMode = "single"
+			} else if effRole == "" {
+				dec := orchestrator.ClassifyComplexity(collectComplexitySignals(cmd.Context(), repo, query))
+				if effort != "" && !strings.EqualFold(effort, "auto") {
+					dec.Effort = strings.ToLower(strings.TrimSpace(effort))
+					dec.Reason = "explicit --effort=" + dec.Effort
+					switch dec.Effort {
+					case "low":
+						dec.Role = "quick"
+					case "high":
+						dec.Role = "plan"
+					default:
+						dec.Role = "implement"
+					}
+				}
+				effRole = dec.Role
+				fmt.Fprintf(os.Stderr, "route: effort=%s role=%s (%s)\n", dec.Effort, dec.Role, dec.Reason)
+			}
+			return runOrchestrate(cmd.Context(), repo, query, effRole, effMode, compare, os.Stdout)
 		},
 	}
 	cmd.Flags().StringVar(&role, "role", "", "explicit role (plan|implement|review|quick|default)")
-	cmd.Flags().StringVar(&mode, "mode", "auto", "auto or single")
+	cmd.Flags().StringVar(&mode, "mode", "auto", "auto|manual|off|single")
+	cmd.Flags().StringVar(&effort, "effort", "auto", "auto|low|medium|high")
 	cmd.Flags().BoolVar(&compare, "compare", false, "run parallel lanes side by side")
 	cmd.Flags().BoolVar(&compare, "parallel", false, "alias for --compare")
 	return cmd
+}
+
+func collectComplexitySignals(ctx context.Context, repo, query string) orchestrator.ComplexitySignals {
+	sig := orchestrator.ComplexitySignals{Query: query}
+	db, err := openDB(repo)
+	if err != nil {
+		return sig
+	}
+	defer db.Close()
+	branch, err := currentBranchOrCreate(ctx, db)
+	if err != nil {
+		return sig
+	}
+	compiled, err := compiler.BuildContext(ctx, db, repo, branch.ID, query, 4000)
+	if err != nil {
+		return sig
+	}
+	modSeen := map[string]bool{}
+	for _, p := range compiled.Packed {
+		if p.Candidate.ItemKind != "file" && p.Candidate.ItemKind != "symbol" {
+			continue
+		}
+		ref := p.Candidate.DisplayRef
+		if i := strings.IndexByte(ref, ':'); i > 0 {
+			ref = ref[:i]
+		}
+		if dir := filepath.ToSlash(filepath.Dir(ref)); dir != "" && dir != "." {
+			modSeen[dir] = true
+		}
+		if notes, nErr := db.ListMemoryForPath(ctx, ref); nErr == nil {
+			for _, n := range notes {
+				if n.NoteKind == "rejected" {
+					sig.HasAvoid = true
+					break
+				}
+			}
+		}
+	}
+	sig.ModulesTouched = len(modSeen)
+	sig.MaxCallers = len(compiled.Anchors)
+	return sig
 }
 
 // compileOrchestrateContext builds the system prompt and budgeted code/briefing

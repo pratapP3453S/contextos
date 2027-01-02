@@ -20,9 +20,11 @@ type Config struct {
 	Theme          string            `mapstructure:"theme"`           // auto | dark | light | plain
 	MaxReverify    int               `mapstructure:"max_reverify"`    // 0..5 automatic verify retries in same chat
 	SendGraceMs    int               `mapstructure:"send_grace_ms"`   // pre-send hold bar in ms (0 = instant)
-	PromptEnhancer string            `mapstructure:"prompt_enhancer"` // auto | off
-	SemanticVerify bool              `mapstructure:"semantic_verify"` // optional review-role requirement check
-	UserName       string            `mapstructure:"user_name"`       // optional local display name
+	PromptEnhancer     string            `mapstructure:"prompt_enhancer"`     // auto | off
+	SemanticVerify     bool              `mapstructure:"semantic_verify"`     // optional review-role requirement check
+	OrchestratorMode   string            `mapstructure:"orchestrator_mode"`   // auto | manual | off
+	OrchestratorEffort string            `mapstructure:"orchestrator_effort"` // auto | low | medium | high
+	UserName           string            `mapstructure:"user_name"`           // optional local display name
 }
 
 // Default returns the default configuration.
@@ -37,8 +39,10 @@ func Default() Config {
 		Theme:          "auto",
 		MaxReverify:    2,
 		SendGraceMs:    1500,
-		PromptEnhancer: "auto",
-		SemanticVerify: false,
+		PromptEnhancer:     "auto",
+		SemanticVerify:     false,
+		OrchestratorMode:   "auto",
+		OrchestratorEffort: "auto",
 	}
 }
 
@@ -73,6 +77,12 @@ prompt_enhancer = "auto"
 
 # Optional review-role check comparing answer against user requirements.
 semantic_verify = false
+
+# Orchestrator mode: auto | manual | off
+orchestrator_mode = "auto"
+
+# Orchestrator effort level: auto | low | medium | high
+orchestrator_effort = "auto"
 
 # Optional local display name.
 user_name = ""
@@ -122,6 +132,8 @@ func Load(cosDir string) (Config, error) {
 	v.SetDefault("send_grace_ms", cfg.SendGraceMs)
 	v.SetDefault("prompt_enhancer", cfg.PromptEnhancer)
 	v.SetDefault("semantic_verify", cfg.SemanticVerify)
+	v.SetDefault("orchestrator_mode", cfg.OrchestratorMode)
+	v.SetDefault("orchestrator_effort", cfg.OrchestratorEffort)
 	v.SetDefault("user_name", cfg.UserName)
 
 	if err := v.ReadInConfig(); err != nil {
@@ -158,6 +170,28 @@ func Load(cosDir string) (Config, error) {
 		cfg.PromptEnhancer = "off"
 	default:
 		return cfg, errors.New("invalid prompt_enhancer: must be auto or off")
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.OrchestratorMode)) {
+	case "", "auto":
+		cfg.OrchestratorMode = "auto"
+	case "manual":
+		cfg.OrchestratorMode = "manual"
+	case "off":
+		cfg.OrchestratorMode = "off"
+	default:
+		return cfg, errors.New("invalid orchestrator_mode: must be auto, manual, or off")
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.OrchestratorEffort)) {
+	case "", "auto":
+		cfg.OrchestratorEffort = "auto"
+	case "low":
+		cfg.OrchestratorEffort = "low"
+	case "medium":
+		cfg.OrchestratorEffort = "medium"
+	case "high":
+		cfg.OrchestratorEffort = "high"
+	default:
+		return cfg, errors.New("invalid orchestrator_effort: must be auto, low, medium, or high")
 	}
 	return cfg, nil
 }

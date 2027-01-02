@@ -21,6 +21,7 @@ func newMcpCmd() *cobra.Command {
 MCP Slash Prompts (exposed as / commands in supporting hosts):
   /cos              Smart check (status, bootstrap, stale wiki, updates) + task guide
   /cos-web          List and resume a saved browser-extension web AI chat
+  /cos-orchestrator Opt-in effort/role routing guide (auto|low|medium|high)
   /cos_bootstrap    One-time paced LLM Wiki bootstrap
   /cos_sync_wiki    Refresh only stale/changed module summaries
   /cos_handoff      Save focus, next steps, blockers & key files to NOW.md

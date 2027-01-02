@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pratapP3453S/contextos/internal/store"
+	"github.com/pratapP3453S/contextos/internal/wiki"
 )
 
 const (
@@ -102,4 +103,37 @@ func buildCrossAgentMemory(ctx context.Context, db *store.DB, branchID, currentS
 		capTok = budget / 8
 	}
 	return fitWholeLines(strings.Join(lines, "\n"), capTok)
+}
+
+// buildFreshnessNotice returns a 1-line warning ONLY when an anchor file
+// belongs to a module with a stale or missing wiki summary (0 tokens when fresh).
+func buildFreshnessNotice(repoRoot string, activePaths []string) string {
+	if repoRoot == "" || len(activePaths) == 0 {
+		return ""
+	}
+	stale := wiki.StaleModules(repoRoot, 0)
+	if len(stale) == 0 {
+		return ""
+	}
+	var hit []string
+	seen := map[string]bool{}
+	for _, m := range stale {
+		mod := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(m.Name)), "./")
+		for _, ap := range activePaths {
+			p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(ap)), "./")
+			match := (mod == "." && !strings.Contains(p, "/")) || (mod != "." && (p == mod || strings.HasPrefix(p, mod+"/")))
+			if match && !seen[mod] {
+				seen[mod] = true
+				hit = append(hit, m.Name)
+				break
+			}
+		}
+		if len(hit) >= 3 {
+			break
+		}
+	}
+	if len(hit) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Freshness: code paths/lines above are live, but module summary is stale/missing for %s (run /cos to refresh).", strings.Join(hit, ", "))
 }

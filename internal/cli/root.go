@@ -60,6 +60,7 @@ MCP Slash Prompts (in connected AI hosts like Claude Code, Cursor, Antigravity):
 	root.AddCommand(newBlastCmd())
 	root.AddCommand(newDebugCmd())
 	root.AddCommand(newReviewCmd())
+	root.AddCommand(newPrSummaryCmd())
 	root.AddCommand(newAskCmd())
 	root.AddCommand(newHistoryCmd())
 	root.AddCommand(newWebChatsCmd())

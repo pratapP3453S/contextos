@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pratapP3453S/contextos/internal/config"
 	"github.com/pratapP3453S/contextos/internal/memory"
 	"github.com/pratapP3453S/contextos/internal/wiki"
 )
@@ -24,6 +25,15 @@ func registerPrompts(srv *mcp.Server, e *engine) {
 		Title:       "ContextOS web AI chats",
 		Description: "Lists saved browser-extension web AI chats (ChatGPT, Claude, Gemini, etc.) so you can resume any one without polluting fresh chats.",
 	}, e.promptResumeWeb)
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "cos-orchestrator",
+		Title:       "ContextOS orchestrator effort guide",
+		Description: "Opt-in effort/role routing guidance (auto|low|medium|high) for the host AI — keeps token spend tight on simple tasks and deep on risky ones.",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "effort", Description: "Optional effort override: auto | low | medium | high", Required: false},
+		},
+	}, e.promptOrchestrator)
 
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "cos_bootstrap",
@@ -166,6 +176,47 @@ func (e *engine) promptHandoff(ctx context.Context, req *mcp.GetPromptRequest) (
 	sb.WriteString("Otherwise call `cos_handoff` with concise `focus`, `next`, `blockers`, `summary`, and key `files`. ")
 	sb.WriteString("If a new architectural decision was made this session and is not yet recorded, call `cos_save_decision` once.")
 	return singlePromptResult("ContextOS handoff", sb.String()), nil
+}
+
+func (e *engine) promptOrchestrator(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	unlock, err := e.lockReadyForSession(ctx, req.Session)
+	if err != nil {
+		return singlePromptResult("ContextOS orchestrator", err.Error()), nil
+	}
+	defer unlock()
+
+	cfg, _ := config.Load(e.cosDir)
+	mode := cfg.OrchestratorMode
+	if mode == "" {
+		mode = "auto"
+	}
+	effort := cfg.OrchestratorEffort
+	if effort == "" {
+		effort = "auto"
+	}
+	if req != nil && req.Params != nil && req.Params.Arguments != nil {
+		if ov := strings.ToLower(strings.TrimSpace(req.Params.Arguments["effort"])); ov == "auto" || ov == "low" || ov == "medium" || ov == "high" {
+			effort = ov
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "ContextOS orchestrator mode=%s effort=%s (host AI guidance; keep .cos/ silent):\n", mode, effort)
+	switch effort {
+	case "low":
+		sb.WriteString("- Effort LOW (token-saver): answer directly in minimum tokens, skip planning/subagents, read only exact listed lines from `cos_context`, and avoid extra tool calls.\n")
+	case "medium":
+		sb.WriteString("- Effort MEDIUM (balanced): call `cos_context` once, make the smallest complete diff directly, and run targeted verification only.\n")
+	case "high":
+		sb.WriteString("- Effort HIGH (deep): call `cos_context` + `cos_blast_radius` before editing shared code, plan first (use a reasoning/plan subagent if your host supports one), check `[AVOID]` lessons, and run `cos review` / tests before finishing.\n")
+	default:
+		sb.WriteString("- Effort AUTO: match thinking depth to real code risk (0 tokens wasted on easy asks):\n")
+		sb.WriteString("  * Simple Q&A / tiny 1-file edit -> LOW (skip planning, minimal tokens).\n")
+		sb.WriteString("  * Normal scoped feature/fix -> MEDIUM (direct minimal diff + targeted test).\n")
+		sb.WriteString("  * High fan-in file, `[AVOID]` warning, auth/schema/concurrency, or 3+ modules -> HIGH (plan first, use a reasoning subagent if available, `cos_blast_radius`, and `cos review` / full test).\n")
+	}
+	sb.WriteString("Respect any token/rate limit on your current plan by stepping down one effort level if needed.")
+	return singlePromptResult("ContextOS orchestrator", sb.String()), nil
 }
 
 func (e *engine) promptResumeWeb(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {

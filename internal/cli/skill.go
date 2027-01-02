@@ -55,6 +55,30 @@ func newSkillInstallCmd() *cobra.Command {
 	return cmd
 }
 
+func detectedSkillTargets(home string) []struct{ label, dir string } {
+	var targets []struct{ label, dir string }
+	for _, k := range knownSkillRoots {
+		rootPath := filepath.Join(home, k.root)
+		if st, err := os.Stat(rootPath); err == nil && st.IsDir() {
+			targets = append(targets, struct{ label, dir string }{k.label, filepath.Join(rootPath, "skills")})
+		}
+	}
+	return targets
+}
+
+func missingSkillTargets(home string) []string {
+	var labels []string
+	for _, t := range detectedSkillTargets(home) {
+		for _, name := range []string{"cos", "cos-web", "cos-orchestrator"} {
+			if _, err := os.Stat(filepath.Join(t.dir, name, "SKILL.md")); err != nil {
+				labels = append(labels, t.label)
+				break
+			}
+		}
+	}
+	return labels
+}
+
 func runSkillInstall(home, customDir string, out io.Writer) error {
 	var targets []struct {
 		label string
@@ -67,12 +91,7 @@ func runSkillInstall(home, customDir string, out io.Writer) error {
 		}
 		targets = append(targets, struct{ label, dir string }{"custom", abs})
 	} else {
-		for _, k := range knownSkillRoots {
-			rootPath := filepath.Join(home, k.root)
-			if st, err := os.Stat(rootPath); err == nil && st.IsDir() {
-				targets = append(targets, struct{ label, dir string }{k.label, filepath.Join(rootPath, "skills")})
-			}
-		}
+		targets = detectedSkillTargets(home)
 	}
 
 	if len(targets) == 0 {
@@ -87,6 +106,7 @@ func runSkillInstall(home, customDir string, out io.Writer) error {
 	}{
 		{name: "cos", data: skills.CosSkill},
 		{name: "cos-web", data: skills.CosWebSkill},
+		{name: "cos-orchestrator", data: skills.CosOrchestratorSkill},
 	}
 
 	for _, t := range targets {
@@ -102,6 +122,6 @@ func runSkillInstall(home, customDir string, out io.Writer) error {
 		}
 	}
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "Restart / reload your AI CLI or IDE to pick up /cos and /cos-web.")
+	fmt.Fprintln(out, "Restart / reload your AI CLI or IDE to pick up /cos, /cos-web, and /cos-orchestrator.")
 	return nil
 }

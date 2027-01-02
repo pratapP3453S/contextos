@@ -79,4 +79,9 @@ func TestBuildCrossAgentMemoryScoping(t *testing.T) {
 			t.Fatalf("should have excluded %q, got:\n%s", bad, out)
 		}
 	}
+
+	// Freshness notice stays silent (0 tokens) when no knowledge.json / stale modules exist.
+	if got := buildFreshnessNotice(t.TempDir(), []string{"apps/auth/jwt.go"}); got != "" {
+		t.Fatalf("expected empty freshness notice without stale modules, got %q", got)
+	}
 }

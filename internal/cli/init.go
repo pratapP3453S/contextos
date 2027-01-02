@@ -272,6 +272,7 @@ func initRepoWithOptions(ctx context.Context, repo string, opts InitOptions) err
 	}
 	maybeUpdateGitignore(repo, opts)
 	maybeInstallHooks(repo, opts)
+	maybeInstallSkills(opts)
 	fmt.Println("Tip: connect Antigravity / Claude Code / Cursor with 'cos mcp install --target all'")
 	return nil
 }
@@ -360,6 +361,38 @@ func maybeInstallHooks(repo string, opts InitOptions) {
 	if msg, err := InstallGitHooks(repo); err == nil {
 		fmt.Fprintln(out, msg)
 	}
+}
+
+func maybeInstallSkills(opts InitOptions) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	missing := missingSkillTargets(home)
+	if len(missing) == 0 {
+		return
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	approved, prompted := ui.PromptConfirm(ui.PromptConfig{
+		Title:      "Install slash-command skills?",
+		Message:    "Add /cos, /cos-web, and /cos-orchestrator into detected AI tools: " + strings.Join(missing, ", ") + ".",
+		YesLabel:   "Install skills",
+		NoLabel:    "Skip",
+		DefaultYes: true,
+		AutoYes:    opts.Yes,
+		In:         opts.In,
+		Out:        out,
+	})
+	if !approved {
+		if !prompted {
+			fmt.Fprintln(out, "Tip: run 'cos skill install --global' to install /cos, /cos-web, and /cos-orchestrator.")
+		}
+		return
+	}
+	_ = runSkillInstall(home, "", out)
 }
 
 // UpdateGitignoreEntries idempotently appends only missing entries into repo's

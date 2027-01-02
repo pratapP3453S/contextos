@@ -49,7 +49,7 @@ func newCommitCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&opts.Message, "message", "m", "", "commit message")
 	cmd.Flags().StringVar(&opts.Intent, "intent", "", "short why note for this commit")
-	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "confirm without prompting (never stages secrets)")
+	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "confirm without prompting (never stages secrets)")
 	cmd.Flags().BoolVar(&opts.NoAI, "no-ai", false, "never call AI to draft message/intent")
 	cmd.Flags().StringVar(&opts.Provider, "provider", "", "provider override")
 	cmd.Flags().StringVar(&opts.Model, "model", "", "model override")

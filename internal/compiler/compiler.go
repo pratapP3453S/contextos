@@ -775,6 +775,26 @@ func buildContext(ctx context.Context, db *store.DB, repoRoot, branchID, query s
 				restBudget = 0
 			}
 		}
+		if fresh := buildFreshnessNotice(repoRoot, anchorPaths); fresh != "" {
+			ftTok := CountTokens(fresh).Tokens
+			briefingItems = append(briefingItems, PackedItem{
+				Candidate: ContextCandidate{
+					ItemKind:   "briefing",
+					DisplayRef: "Context Freshness",
+					FullText:   fresh,
+					FullTokens: ftTok,
+					Priority:   194,
+				},
+				IncludeMode: "full",
+				Text:        fresh,
+				Tokens:      ftTok,
+			})
+			briefingUsed += ftTok
+			restBudget = budget - briefingUsed
+			if restBudget < 0 {
+				restBudget = 0
+			}
+		}
 	}
 	rp, rused := packContractFirst(candidates, restBudget, symKindByID, cg)
 	packed := make([]PackedItem, 0, len(briefingItems)+len(rp))
